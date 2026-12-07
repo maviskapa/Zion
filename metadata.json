@@ -1,0 +1,6 @@
+{
+  "name": "zoin",
+  "description": "Zambia Online Interactions — turn verified consumer purchases into Juzzup and GBuzz rewards, AI radio engagement, sealed-bid goods, and mobile money cash-outs.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
