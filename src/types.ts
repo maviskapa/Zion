@@ -121,6 +121,62 @@ export interface CatClockSnapshot {
   scheduleBlocks: CatScheduleBlock[];
 }
 
+export interface VerifiedFactBullet {
+  id: string;
+  category: string;
+  headline: string;
+  body: string;
+  region: string;
+}
+
+export interface SixtyMinClockSegment {
+  id: string;
+  window: string;
+  label: string;
+  kind: 'editorial' | 'ad_pod';
+  durationSec: number;
+  notes: string;
+}
+
+export interface BroadcastHourSummary {
+  hourIndex: number;
+  timeWindowLabel: string;
+  channelSlug: string;
+  fallbackChannelName: string;
+  showTitle: string;
+  hostsLabel: string;
+  hostOneName: string;
+  hostTwoName: string | null;
+  isVoiceTrack: boolean;
+  interactionMode: 'ai_dual' | 'ai_live_interview';
+  languageFocus: string;
+  podA: string;
+  podB: string;
+  podC: string;
+  verifiedFactRefs: string[];
+  useVerbatim: boolean;
+  isActive: boolean;
+}
+
+export interface HourlyBroadcastScriptBlock extends BroadcastHourSummary {
+  segment1Script: string;
+  segment2Script: string;
+  segment3Script: string;
+  segment4Script: string;
+}
+
+export interface Broadcast24hBootstrapPayload {
+  packDate: string;
+  currentCatHour: number;
+  shortHourStr: string;
+  catHourOverride: number | null;
+  verbatimMode: boolean;
+  currentHourBlock: HourlyBroadcastScriptBlock;
+  sixtyMinClock: SixtyMinClockSegment[];
+  verifiedFacts: VerifiedFactBullet[];
+  hours: BroadcastHourSummary[];
+}
+
 export interface StandardSpotRateTier {
   tierKey: 'off_peak' | 'standard' | 'lunch_peak' | 'morning_peak' | 'evening_peak';
   label: string;
@@ -271,6 +327,36 @@ export interface RadioNewsBulletin {
   published_at: string;
 }
 
+export type LiveMusicQueueMode = 'scheduled' | 'manual' | 'all_shuffled';
+
+export interface MusicDaypartRecord {
+  id: number;
+  name: string;
+  startHour: number;
+  endHour: number;
+  genres: string[];
+  trackIds: number[];
+  shuffleMode: boolean;
+  isActive: boolean;
+  sortOrder: number;
+}
+
+export interface LiveMusicScheduleState {
+  mode: LiveMusicQueueMode;
+  catHour: number;
+  catTimeLabel: string;
+  activeDaypart: MusicDaypartRecord | null;
+  daypartOverrideId?: number | null;
+  manualQueueIds?: number[];
+  orderedTrackIds?: number[];
+  anchorEpochSec: number;
+  currentTrackId: number | null;
+  currentTrackIndex: number;
+  trackElapsedSec: number;
+  nextTrackId: number | null;
+  dayparts?: MusicDaypartRecord[];
+}
+
 export interface Artist {
   id: number;
   name: string;
@@ -297,6 +383,11 @@ export interface Track {
   album_name?: string | null;
   genre?: string | null;
   uploaded_by?: number | null;
+  audio_sha256?: string | null;
+  release_year?: number | null;
+  is_explicit?: number | null;
+  rights_owner?: string | null;
+  status?: 'approved' | 'pending_review' | 'archived';
   artist_name: string;
   artist_city: string;
   accent_color: string;
@@ -310,6 +401,9 @@ export interface RadioAdvert {
   title: string;
   body: string;
   imageUrl: string;
+  galleryImageUrls?: string[];
+  matchedGenres?: string[];
+  musicCorrelationNote?: string | null;
   audioUrl?: string | null;
   durationSec?: number;
   voiceStyle?: string;
@@ -403,10 +497,78 @@ export interface ReceiptRecord {
   created_at: string;
 }
 
+export interface BrandLiveStream {
+  id: number;
+  brand_user_id: number;
+  brand_name: string;
+  campaign_id: number | null;
+  campaign_title?: string | null;
+  title: string;
+  description: string;
+  category: string;
+  source_type: 'youtube_live' | 'direct_video' | 'studio_camera';
+  youtube_url: string | null;
+  youtube_video_id: string | null;
+  youtube_channel_id: string | null;
+  stream_url: string | null;
+  rtmp_ingest_url: string | null;
+  stream_key_masked: string | null;
+  thumbnail_url: string | null;
+  status: 'draft' | 'scheduled' | 'live' | 'paused' | 'ended';
+  scheduled_start_at: string | null;
+  started_at: string | null;
+  ended_at: string | null;
+  gbuzz_per_min: number;
+  join_bonus_gbuzz: number;
+  max_gbuzz_per_viewer: number;
+  require_phone_verified: number;
+  is_featured: number;
+  chat_enabled: number;
+  viewer_count: number;
+  peak_viewers: number;
+  total_gbuzz_awarded: number;
+  moderation_notes: string | null;
+  created_by: number | null;
+  created_at: string;
+  updated_at: string;
+  my_gbuzz_earned?: number;
+  my_minutes_credited?: number;
+  my_join_bonus_claimed?: boolean;
+}
+
+export interface LiveStreamComment {
+  id: number;
+  stream_id: number;
+  user_id: number;
+  display_name: string;
+  body: string;
+  is_pinned: number;
+  created_at: string;
+}
+
+export interface LiveStreamSettings {
+  gbuzzPerMin: number;
+  joinBonusGbuzz: number;
+  dailyMinutesCap: number;
+  requirePhoneVerified: boolean;
+  youtubeDefaultChannelUrl: string;
+  rtmpIngestBase: string;
+}
+
+export interface BrandAccountSummary {
+  id: number;
+  display_name: string;
+  email: string | null;
+  company_name: string | null;
+  company_sector: string | null;
+  role: string;
+}
+
 export interface BootstrapResponse {
   serverTimeIso: string;
   secondsIntoHour: number;
   catClock?: CatClockSnapshot;
+  broadcast24h?: Broadcast24hBootstrapPayload;
   rateCard?: RadioRateCard;
   settings: Record<string, string>;
   campaigns: ActiveCampaign[];
@@ -445,10 +607,12 @@ export interface BootstrapResponse {
     }>;
     radioPresenters?: RadioPresenterOption[];
     playlistQueue?: number[];
+    musicSchedule?: LiveMusicScheduleState;
   };
   artists: Artist[];
   tracks: Track[];
   playlists: Playlist[];
+  liveStreams?: BrandLiveStream[];
   userData: {
     user: UserProfile;
     campaignBalances: CampaignBalance[];
@@ -456,6 +620,7 @@ export interface BootstrapResponse {
     myBids: MyBidRecord[];
     myCashouts: CashoutRecord[];
     myReceipts: ReceiptRecord[];
+    myTracks?: Track[];
     dailyUsage: {
       scansToday: number;
       radioMinsToday: number;

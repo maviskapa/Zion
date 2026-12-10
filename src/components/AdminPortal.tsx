@@ -12,16 +12,25 @@ import {
   AlertOctagon,
   Layers,
   Sliders,
+  Tv,
 } from 'lucide-react';
 import {
   AdBookingRecord,
+  BrandAccountSummary,
+  BrandLiveStream,
   CatClockSnapshot,
+  HourlyBroadcastScriptBlock,
   LiveGuestBooking,
+  LiveMusicScheduleState,
+  LiveStreamSettings,
   RadioRateCard,
+  SixtyMinClockSegment,
   StudioEpisodeItem,
   UserProfile,
+  VerifiedFactBullet,
 } from '../types';
 import { BroadcastControlPanel } from './BroadcastControlPanel';
+import { AdminLiveStreamsPanel } from './AdminLiveStreamsPanel';
 import { StudioSuitePanel } from './StudioSuitePanel';
 import {
   AdminAdvertItem,
@@ -86,11 +95,26 @@ interface AdminOverview {
   unlinkedAudioCount?: number;
   radioPresenters?: Array<{ name: string; voice: string; tagline: string }>;
   catClock?: CatClockSnapshot;
+  broadcast24h?: {
+    packDate: string;
+    currentCatHour: number;
+    shortHourStr: string;
+    catHourOverride: number | null;
+    verbatimMode: boolean;
+    currentHourBlock: HourlyBroadcastScriptBlock;
+    sixtyMinClock: SixtyMinClockSegment[];
+    verifiedFacts: VerifiedFactBullet[];
+    hours: HourlyBroadcastScriptBlock[];
+  };
   rateCard?: RadioRateCard;
   guestBookings?: LiveGuestBooking[];
   adBookings?: AdBookingRecord[];
   studioEpisodes?: StudioEpisodeItem[];
   channels?: AdminChannelItem[];
+  musicSchedule?: LiveMusicScheduleState;
+  liveStreams?: BrandLiveStream[];
+  brandAccounts?: BrandAccountSummary[];
+  liveStreamSettings?: LiveStreamSettings;
   radioModeration: {
     shoutouts: Array<{ id: number; display_name: string; message: string; status: string }>;
     playlists: Array<{ id: number; display_name: string; title: string; radio_status: string; cover_image_url?: string | null }>;
@@ -99,7 +123,21 @@ interface AdminOverview {
 }
 
 export const AdminPortal: React.FC<AdminPortalProps> = ({ token, user, onOpenAuth, onRefreshGlobal }) => {
-  const [tab, setTab] = useState<'campaigns' | 'receipts' | 'cashouts' | 'radio' | 'broadcast' | 'studio' | 'settings' | 'ai'>('campaigns');
+  const [tab, setTabState] = useState<'campaigns' | 'receipts' | 'cashouts' | 'radio' | 'live_streams' | 'broadcast' | 'studio' | 'settings' | 'ai' | 'landing'>(() => {
+    try {
+      const saved = window.sessionStorage.getItem('zoin_admin_tab');
+      if (saved === 'campaigns' || saved === 'receipts' || saved === 'cashouts' || saved === 'radio' || saved === 'live_streams' || saved === 'broadcast' || saved === 'studio' || saved === 'settings' || saved === 'ai' || saved === 'landing') {
+        return saved;
+      }
+    } catch {}
+    return 'campaigns';
+  });
+  const setTab = (nextTab: 'campaigns' | 'receipts' | 'cashouts' | 'radio' | 'live_streams' | 'broadcast' | 'studio' | 'settings' | 'ai' | 'landing') => {
+    setTabState(nextTab);
+    try {
+      window.sessionStorage.setItem('zoin_admin_tab', nextTab);
+    } catch {}
+  };
   const [overview, setOverview] = useState<AdminOverview | null>(null);
   const [receiptImages, setReceiptImages] = useState<Record<number, string>>({});
   const [invCampId, setInvCampId] = useState('');
@@ -138,6 +176,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ token, user, onOpenAut
   };
 
   useEffect(() => {
+    if (!token || user?.role !== 'admin') {
+      setOverview(null);
+      setErr(null);
+      return;
+    }
     void loadOverview();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token, user?.role]);
@@ -301,6 +344,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ token, user, onOpenAut
           ['campaigns', 'Campaigns & Rounds', PackagePlus],
           ['receipts', `Receipts (${overview.receiptQueue.length})`, FileSearch],
           ['cashouts', 'Cash-outs', DollarSign],
+          ['live_streams', `Live Video (${overview.liveStreams?.filter((s) => s.status === 'live').length || 0})`, Tv],
+          ['landing', 'Landing Page', Shield],
           ['radio', 'Radio & Mod', Radio],
           ['broadcast', 'Broadcast Center', Layers],
           ['studio', 'Studio Suite', Sliders],
@@ -606,7 +651,86 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ token, user, onOpenAut
         />
       )}
 
-      {tab === 'settings' && (
+      {tab === 'landing' && overview && (
+        <div className="glass-card rounded-3xl p-6 space-y-6 text-white max-w-4xl mx-auto">
+          <div>
+            <h2 className="font-display text-xl font-extrabold">Landing Page Customizer & Full-Screen Visuals</h2>
+            <p className="text-xs text-[#B9AECB] mt-1">
+              Customize the full-screen hero image URLs and headlines displayed on the shopper discovery landing page.
+            </p>
+          </div>
+
+          <div className="space-y-6">
+            {[
+              {
+                keyPrefix: 'landing_scan',
+                title: 'Scene 01: Scan Receipts',
+                defaultHeadline: 'Turn everyday till slips into radio credit.',
+              },
+              {
+                keyPrefix: 'landing_radio',
+                title: 'Scene 02: Zoin Radio',
+                defaultHeadline: 'Stream Zambian radio and earn every minute.',
+              },
+              {
+                keyPrefix: 'landing_rewards',
+                title: 'Scene 03: Win & Cash Out',
+                defaultHeadline: 'Bid on real hardware or cash out to mobile money.',
+              },
+              {
+                keyPrefix: 'landing_live',
+                title: 'Scene 04: Brand Live TV',
+                defaultHeadline: 'Watch live brand streams and earn instant GBuzz.',
+              },
+            ].map((scene) => {
+              const headlineSetting = overview.settings.find((s) => s.key === `${scene.keyPrefix}_headline`);
+              const urlSetting = overview.settings.find((s) => s.key === `${scene.keyPrefix}_hero_url`);
+              return (
+                <div key={scene.keyPrefix} className="rounded-2xl border border-white/10 bg-black/40 p-5 space-y-3">
+                  <h3 className="font-display text-sm font-bold text-amber-300">{scene.title}</h3>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div>
+                      <label className="block text-xs text-[#B9AECB] mb-1">Custom Headline</label>
+                      <input
+                        type="text"
+                        defaultValue={headlineSetting?.value || scene.defaultHeadline}
+                        onBlur={(e) => {
+                          void callAdmin('/api/admin/settings', 'PUT', { key: `${scene.keyPrefix}_headline`, value: e.target.value }, `Updated ${scene.keyPrefix} headline`);
+                        }}
+                        className="w-full min-h-[42px] rounded-xl bg-white/5 border border-white/15 px-3 text-xs text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-[#B9AECB] mb-1">Full-Screen Hero Image / WebP URL</label>
+                      <input
+                        type="url"
+                        placeholder="https://... (Leave blank for default WebP)"
+                        defaultValue={urlSetting?.value || ''}
+                        onBlur={(e) => {
+                          void callAdmin('/api/admin/settings', 'PUT', { key: `${scene.keyPrefix}_hero_url`, value: e.target.value }, `Updated ${scene.keyPrefix} hero URL`);
+                        }}
+                        className="w-full min-h-[42px] rounded-xl bg-white/5 border border-white/15 px-3 text-xs text-emerald-300 font-mono-num"
+                      />
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="pt-3 flex items-center justify-end">
+            <button
+              type="button"
+              onClick={loadOverview}
+              className="min-h-[44px] px-6 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-bold text-xs"
+            >
+              Reload Landing Configuration
+            </button>
+          </div>
+        </div>
+      )}
+
+      {tab === 'settings' && overview && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
           <div className="lg:col-span-6 glass-card rounded-3xl p-5 space-y-3">
             <h2 className="font-display text-base font-bold text-white">Configurable platform settings</h2>
@@ -795,10 +919,32 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ token, user, onOpenAut
         <BroadcastControlPanel
           token={token}
           catClock={overview.catClock}
+          broadcast24h={overview.broadcast24h}
           rateCard={overview.rateCard}
           channels={overview.channels || []}
           guestBookings={overview.guestBookings || []}
           adBookings={overview.adBookings || []}
+          campaigns={overview.campaigns}
+          onRefresh={loadOverview}
+          onRefreshGlobal={onRefreshGlobal}
+        />
+      )}
+
+      {tab === 'live_streams' && token && (
+        <AdminLiveStreamsPanel
+          token={token}
+          streams={overview.liveStreams || []}
+          brandAccounts={overview.brandAccounts || []}
+          liveStreamSettings={
+            overview.liveStreamSettings || {
+              gbuzzPerMin: 2,
+              joinBonusGbuzz: 2,
+              dailyMinutesCap: 60,
+              requirePhoneVerified: false,
+              youtubeDefaultChannelUrl: '',
+              rtmpIngestBase: 'rtmp://a.rtmp.youtube.com/live2',
+            }
+          }
           campaigns={overview.campaigns}
           onRefresh={loadOverview}
           onRefreshGlobal={onRefreshGlobal}

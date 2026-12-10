@@ -1,6 +1,25 @@
-import React, { useEffect, useState } from 'react';
-import { Building2, Plus, CreditCard, Download, BarChart3, Trash2, CheckCircle2, Radio } from 'lucide-react';
-import { AdBookingRecord, CampaignBundlePackage, StandardSpotRateTier, UserProfile } from '../types';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Building2,
+  Plus,
+  CreditCard,
+  Download,
+  BarChart3,
+  Trash2,
+  CheckCircle2,
+  Radio,
+  Tv,
+  Video,
+  Youtube,
+  Play,
+  Pause,
+  Square,
+  X,
+  Link2,
+  Users,
+  Camera,
+} from 'lucide-react';
+import { AdBookingRecord, BrandLiveStream, CampaignBundlePackage, StandardSpotRateTier, UserProfile } from '../types';
 import { formatKwacha } from '../i18n';
 
 interface BrandPortalProps {
@@ -66,6 +85,29 @@ export const BrandPortal: React.FC<BrandPortalProps> = ({
   const [bookCtaValue, setBookCtaValue] = useState('*115#');
   const [bookingAd, setBookingAd] = useState(false);
 
+  // Company Live Video Streams & Camera Studio state
+  const [liveStreams, setLiveStreams] = useState<BrandLiveStream[]>([]);
+  const [streamModalOpen, setStreamModalOpen] = useState(false);
+  const [lsTitle, setLsTitle] = useState('');
+  const [lsDesc, setLsDesc] = useState('');
+  const [lsCategory, setLsCategory] = useState('Brand Showcase');
+  const [lsSourceType, setLsSourceType] = useState<'youtube_live' | 'direct_video' | 'studio_camera'>('youtube_live');
+  const [lsYoutubeUrl, setLsYoutubeUrl] = useState('');
+  const [lsStreamUrl, setLsStreamUrl] = useState('');
+  const [lsCampaignId, setLsCampaignId] = useState('');
+  const [lsGbuzzPerMin, setLsGbuzzPerMin] = useState(settings.live_video_gbuzz_per_min || '2');
+  const [lsJoinBonus, setLsJoinBonus] = useState(settings.live_video_join_bonus_gbuzz || '2');
+  const [lsStatus, setLsStatus] = useState<'live' | 'scheduled'>('live');
+  const [lsSaving, setLsSaving] = useState(false);
+
+  const [cameraStream, setCameraStream] = useState<BrandLiveStream | null>(null);
+  const [cameraStreaming, setCameraStreaming] = useState(false);
+  const [cameraViewers, setCameraViewers] = useState(0);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const camMediaRef = useRef<MediaStream | null>(null);
+  const camWsRef = useRef<WebSocket | null>(null);
+  const camIntervalRef = useRef<number | null>(null);
+
   const feePct = Number(settings.management_fee_pct || 20);
   const gbuzzPerKwacha = Number(settings.gbuzz_per_kwacha || 10);
 
@@ -83,6 +125,7 @@ export const BrandPortal: React.FC<BrandPortalProps> = ({
       const d = await res.json();
       setCampaigns(d.campaigns || []);
       setAdBookings(d.adBookings || []);
+      setLiveStreams(d.liveStreams || []);
       setRatePackages(d.rateCard?.packages || []);
       setRateTiers(d.rateCard?.standardRates || []);
     } catch (e) {
@@ -207,6 +250,160 @@ export const BrandPortal: React.FC<BrandPortalProps> = ({
     a.download = `zoin-campaign-${campaignId}.csv`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const stopCameraBroadcast = () => {
+    if (camIntervalRef.current) {
+      window.clearInterval(camIntervalRef.current);
+      camIntervalRef.current = null;
+    }
+    if (camMediaRef.current) {
+      camMediaRef.current.getTracks().forEach((t) => t.stop());
+      camMediaRef.current = null;
+    }
+    if (camWsRef.current) {
+      try {
+        camWsRef.current.close();
+      } catch {}
+      camWsRef.current = null;
+    }
+    setCameraStreaming(false);
+  };
+
+  useEffect(() => {
+    return () => {
+      stopCameraBroadcast();
+    };
+  }, []);
+
+  const startCameraBroadcast = async (stream: BrandLiveStream) => {
+    if (!token) return;
+    setError(null);
+    setCameraStream(stream);
+    setCameraViewers(stream.viewer_count || 0);
+    try {
+      if (stream.status !== 'live') {
+        await fetch(`/api/brand/live-streams/${stream.id}/status`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ status: 'live' }),
+        });
+      }
+      const media = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 640 }, height: { ideal: 360 } },
+        audio: false,
+      });
+      camMediaRef.current = media;
+      if (videoRef.current) {
+        videoRef.current.srcObject = media;
+        void videoRef.current.play();
+      }
+
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(
+        `${proto}//${window.location.host}/ws/brand-live-stream?streamId=${stream.id}&role=broadcaster&token=${encodeURIComponent(token)}`
+      );
+      camWsRef.current = ws;
+      ws.onmessage = (evt) => {
+        try {
+          const msg = JSON.parse(String(evt.data || '{}')) as { viewerCount?: number };
+          if (typeof msg.viewerCount === 'number') setCameraViewers(msg.viewerCount);
+        } catch {}
+      };
+
+      const canvas = document.createElement('canvas');
+      canvas.width = 480;
+      canvas.height = 270;
+      const ctx = canvas.getContext('2d');
+
+      camIntervalRef.current = window.setInterval(() => {
+        if (!videoRef.current || !ctx || ws.readyState !== WebSocket.OPEN) return;
+        ctx.drawImage(videoRef.current, 0, 0, canvas.width, canvas.height);
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.55);
+        ws.send(JSON.stringify({ type: 'camera_frame', dataUrl }));
+      }, 650);
+
+      setCameraStreaming(true);
+      await loadDashboard();
+      onRefreshGlobal();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Camera permission required to broadcast studio video.');
+    }
+  };
+
+  const handleCreateLiveStream = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!token) return;
+    setLsSaving(true);
+    setError(null);
+    try {
+      const res = await fetch('/api/brand/live-streams', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          title: lsTitle.trim(),
+          description: lsDesc.trim(),
+          category: lsCategory.trim(),
+          sourceType: lsSourceType,
+          youtubeUrl: lsSourceType === 'youtube_live' ? lsYoutubeUrl.trim() : null,
+          streamUrl: lsSourceType === 'direct_video' ? lsStreamUrl.trim() : null,
+          campaignId: lsCampaignId ? Number(lsCampaignId) : null,
+          gbuzzPerMin: Number(lsGbuzzPerMin),
+          joinBonusGbuzz: Number(lsJoinBonus),
+          status: lsStatus,
+        }),
+      });
+      const out = await res.json();
+      if (!res.ok) throw new Error(out.error || 'Could not create live stream');
+      setStreamModalOpen(false);
+      setLsTitle('');
+      setLsDesc('');
+      setLsYoutubeUrl('');
+      setLsStreamUrl('');
+      setStatusMsg('Company live stream created! Viewers can now tune in and earn GBuzz.');
+      await loadDashboard();
+      onRefreshGlobal();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to create live stream');
+    } finally {
+      setLsSaving(false);
+    }
+  };
+
+  const handleStreamStatus = async (streamId: number, status: BrandLiveStream['status']) => {
+    if (!token) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/brand/live-streams/${streamId}/status`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ status }),
+      });
+      const out = await res.json();
+      if (!res.ok) throw new Error(out.error || 'Status update failed');
+      await loadDashboard();
+      onRefreshGlobal();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not update stream status');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteStream = async (streamId: number) => {
+    if (!token) return;
+    setBusy(true);
+    try {
+      await fetch(`/api/brand/live-streams/${streamId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      await loadDashboard();
+      onRefreshGlobal();
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
@@ -631,6 +828,355 @@ export const BrandPortal: React.FC<BrandPortalProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Company Video Live Streams Manager */}
+      <div className="glass-card rounded-3xl p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="font-display text-base font-bold text-white flex items-center gap-2">
+              <Tv className="h-4 w-4 text-rose-400" />
+              <span>Company Video Live Streams &amp; YouTube Broadcasts ({liveStreams.length})</span>
+            </h2>
+            <p className="text-xs text-[#B9AECB]">
+              Run multiple live streams simultaneously—link Google YouTube Live, stream direct video, or go live from your studio camera while shoppers earn GBuzz.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setStreamModalOpen(true)}
+            className="min-h-[44px] px-4 rounded-xl bg-gradient-to-r from-rose-500 to-amber-400 text-slate-950 font-extrabold text-xs flex items-center gap-1.5 whitespace-nowrap shrink-0"
+          >
+            <Video className="h-4 w-4" />
+            <span>Launch Video Stream</span>
+          </button>
+        </div>
+
+        {liveStreams.length === 0 ? (
+          <div className="rounded-2xl border border-white/10 bg-black/25 p-6 text-center text-xs text-[#B9AECB]">
+            No company live streams yet. Launch a Google YouTube Live link or studio camera broadcast to reward viewers with GBuzz.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {liveStreams.map((s) => (
+              <div key={s.id} className="rounded-2xl border border-white/10 bg-black/25 p-4 flex flex-col justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2 text-[11px] font-bold">
+                    <span
+                      className={`px-2 py-0.5 rounded-md uppercase ${
+                        s.status === 'live'
+                          ? 'bg-rose-500/25 text-rose-200 border border-rose-400/35'
+                          : 'bg-white/10 text-amber-300'
+                      }`}
+                    >
+                      {s.status}
+                    </span>
+                    <span className="font-mono-num text-emerald-300 flex items-center gap-1">
+                      <Users className="h-3.5 w-3.5" />
+                      {s.viewer_count} watching · {s.total_gbuzz_awarded} GBuzz awarded
+                    </span>
+                  </div>
+                  <div className="font-display text-sm font-bold text-white">{s.title}</div>
+                  <div className="text-[11px] text-[#B9AECB]">
+                    {s.source_type === 'youtube_live'
+                      ? `YouTube Live (${s.youtube_video_id || s.youtube_channel_id || 'Linked'})`
+                      : s.source_type === 'studio_camera'
+                      ? 'In-Browser Studio Camera'
+                      : 'Direct Video Stream'}{' '}
+                    · +{s.join_bonus_gbuzz} join / +{s.gbuzz_per_min}/min GBuzz
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-white/10">
+                  {s.source_type === 'studio_camera' && (
+                    <button
+                      type="button"
+                      onClick={() => void startCameraBroadcast(s)}
+                      className="min-h-[38px] px-3 rounded-xl bg-emerald-500 text-slate-950 font-bold text-xs flex items-center gap-1.5"
+                    >
+                      <Camera className="h-3.5 w-3.5" />
+                      <span>Broadcast Camera Live</span>
+                    </button>
+                  )}
+                  {s.status !== 'live' ? (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleStreamStatus(s.id, 'live')}
+                      className="min-h-[38px] px-3 rounded-xl bg-white/15 text-white font-bold text-xs flex items-center gap-1"
+                    >
+                      <Play className="h-3.5 w-3.5" />
+                      <span>Go Live</span>
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleStreamStatus(s.id, 'paused')}
+                        className="min-h-[38px] px-3 rounded-xl bg-amber-400/20 text-amber-200 font-bold text-xs flex items-center gap-1"
+                      >
+                        <Pause className="h-3.5 w-3.5" />
+                        <span>Pause</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleStreamStatus(s.id, 'ended')}
+                        className="min-h-[38px] px-3 rounded-xl bg-rose-500/20 text-rose-200 font-bold text-xs flex items-center gap-1"
+                      >
+                        <Square className="h-3.5 w-3.5" />
+                        <span>End</span>
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleDeleteStream(s.id)}
+                    aria-label={`Delete ${s.title}`}
+                    className="min-h-[38px] px-2.5 rounded-xl bg-white/5 hover:bg-rose-500/20 text-white/65 hover:text-rose-200 ml-auto"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Full-Screen Brand Launch Live Stream Overlay */}
+      {streamModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Launch company live video stream"
+          className="fixed inset-0 z-[75] bg-[#090811]/98 backdrop-blur-2xl flex flex-col text-white overflow-y-auto"
+        >
+          <div className="sticky top-0 z-20 border-b border-white/10 bg-[#090811]/95 backdrop-blur-xl">
+            <div className="mx-auto max-w-3xl px-5 h-16 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Tv className="h-5 w-5 text-rose-400" />
+                <h3 className="font-display text-base font-extrabold text-white">Launch Company Live Stream</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setStreamModalOpen(false)}
+                className="min-h-[44px] px-3.5 rounded-2xl bg-white/10 hover:bg-white/20 text-xs font-bold flex items-center gap-1.5"
+              >
+                <X className="h-4 w-4" />
+                <span>Close</span>
+              </button>
+            </div>
+          </div>
+
+          <form onSubmit={handleCreateLiveStream} className="flex-1 mx-auto w-full max-w-3xl px-5 py-6 space-y-4">
+            <div>
+              <label className="block text-xs text-white/75 mb-1">Stream Title</label>
+              <input
+                type="text"
+                required
+                value={lsTitle}
+                onChange={(e) => setLsTitle(e.target.value)}
+                placeholder="e.g. Weekend Product Launch & Live Q&A"
+                className="w-full min-h-[44px] rounded-xl bg-white/5 border border-white/15 px-3 text-sm text-white"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs text-white/75 mb-1">Video Source</label>
+                <select
+                  value={lsSourceType}
+                  onChange={(e) => setLsSourceType(e.target.value as 'youtube_live' | 'direct_video' | 'studio_camera')}
+                  className="w-full min-h-[44px] rounded-xl bg-[#120924] border border-white/15 px-3 text-sm text-white"
+                >
+                  <option value="youtube_live">Google YouTube Live Link</option>
+                  <option value="studio_camera">Studio Camera (Go Live Now)</option>
+                  <option value="direct_video">Direct Video URL</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs text-white/75 mb-1">Category</label>
+                <input
+                  type="text"
+                  value={lsCategory}
+                  onChange={(e) => setLsCategory(e.target.value)}
+                  className="w-full min-h-[44px] rounded-xl bg-white/5 border border-white/15 px-3 text-sm text-white"
+                />
+              </div>
+            </div>
+
+            {lsSourceType === 'youtube_live' && (
+              <div>
+                <label className="block text-xs text-white/75 mb-1 flex items-center gap-1.5">
+                  <Youtube className="h-4 w-4 text-rose-400" />
+                  <span>Google YouTube Live / Video URL</span>
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={lsYoutubeUrl}
+                  onChange={(e) => setLsYoutubeUrl(e.target.value)}
+                  placeholder="https://www.youtube.com/watch?v=... or youtu.be/..."
+                  className="w-full min-h-[44px] rounded-xl bg-white/5 border border-white/15 px-3 text-sm text-white"
+                />
+              </div>
+            )}
+
+            {lsSourceType === 'direct_video' && (
+              <div>
+                <label className="block text-xs text-white/75 mb-1 flex items-center gap-1.5">
+                  <Link2 className="h-4 w-4 text-emerald-400" />
+                  <span>Direct HTTPS Video / HLS URL</span>
+                </label>
+                <input
+                  type="url"
+                  required
+                  value={lsStreamUrl}
+                  onChange={(e) => setLsStreamUrl(e.target.value)}
+                  placeholder="https://..."
+                  className="w-full min-h-[44px] rounded-xl bg-white/5 border border-white/15 px-3 text-sm text-white"
+                />
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div>
+                <label className="block text-xs text-white/75 mb-1">Campaign Pool (optional)</label>
+                <select
+                  value={lsCampaignId}
+                  onChange={(e) => setLsCampaignId(e.target.value)}
+                  className="w-full min-h-[44px] rounded-xl bg-[#120924] border border-white/15 px-3 text-xs text-white"
+                >
+                  <option value="">Platform Default Pool</option>
+                  {campaigns
+                    .filter((c) => c.status === 'active')
+                    .map((c) => (
+                      <option key={c.id} value={String(c.id)}>
+                        {c.title}
+                      </option>
+                    ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs text-white/75 mb-1">GBuzz / Min</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={50}
+                  value={lsGbuzzPerMin}
+                  onChange={(e) => setLsGbuzzPerMin(e.target.value)}
+                  className="w-full min-h-[44px] rounded-xl bg-white/5 border border-white/15 px-3 font-mono-num text-sm text-white"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-white/75 mb-1">Join Bonus GBuzz</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={50}
+                  value={lsJoinBonus}
+                  onChange={(e) => setLsJoinBonus(e.target.value)}
+                  className="w-full min-h-[44px] rounded-xl bg-white/5 border border-white/15 px-3 font-mono-num text-sm text-white"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs text-white/75 mb-1">Description</label>
+              <textarea
+                rows={2}
+                value={lsDesc}
+                onChange={(e) => setLsDesc(e.target.value)}
+                placeholder="What will customers discover during this live stream?"
+                className="w-full rounded-xl bg-white/5 border border-white/15 p-3 text-sm text-white"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs text-white/75 mb-1">Initial Status</label>
+              <select
+                value={lsStatus}
+                onChange={(e) => setLsStatus(e.target.value as 'live' | 'scheduled')}
+                className="w-full min-h-[44px] rounded-xl bg-[#120924] border border-white/15 px-3 text-sm text-white"
+              >
+                <option value="live">Go Live Immediately</option>
+                <option value="scheduled">Schedule for Later</option>
+              </select>
+            </div>
+
+            <div className="flex justify-end gap-3 pt-2 border-t border-white/10">
+              <button
+                type="button"
+                onClick={() => setStreamModalOpen(false)}
+                className="min-h-[46px] px-5 rounded-xl border border-white/15 bg-white/5 text-sm font-semibold text-white"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={lsSaving}
+                className="min-h-[46px] px-6 rounded-xl bg-gradient-to-r from-emerald-500 to-amber-400 text-slate-950 font-extrabold text-sm"
+              >
+                {lsSaving ? 'Launching...' : 'Create Live Stream'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Full-Screen Browser Camera Broadcaster Overlay */}
+      {cameraStream && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Live Studio Camera Broadcaster"
+          className="fixed inset-0 z-[75] bg-[#090811]/98 backdrop-blur-2xl flex flex-col text-white overflow-y-auto"
+        >
+          <div className="sticky top-0 z-20 border-b border-white/10 bg-[#090811]/95 backdrop-blur-xl">
+            <div className="mx-auto max-w-4xl px-5 h-16 flex items-center justify-between gap-3">
+              <div>
+                <div className="text-[11px] font-bold uppercase tracking-wider text-rose-300">
+                  {cameraStreaming ? 'Live Studio Camera Broadcasting' : 'Studio Camera Standby'}
+                </div>
+                <h3 className="font-display text-base font-extrabold text-white">{cameraStream.title}</h3>
+              </div>
+              <div className="flex items-center gap-3">
+                <span className="font-mono-num text-xs px-3 py-1.5 rounded-xl bg-white/10 text-emerald-300">
+                  {cameraViewers} live viewers
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    stopCameraBroadcast();
+                    setCameraStream(null);
+                  }}
+                  className="min-h-[44px] px-3.5 rounded-2xl bg-white/10 hover:bg-white/20 text-xs font-bold flex items-center gap-1.5"
+                >
+                  <X className="h-4 w-4" />
+                  <span>Close</span>
+                </button>
+              </div>
+            </div>
+          </div>
+          <div className="flex-1 mx-auto w-full max-w-4xl px-5 py-6 flex flex-col items-center justify-center space-y-4">
+            <div className="aspect-video w-full rounded-3xl overflow-hidden border border-white/15 bg-black">
+              <video ref={videoRef} muted playsInline className="h-full w-full object-cover" />
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                stopCameraBroadcast();
+                setCameraStream(null);
+              }}
+              className="min-h-[48px] px-6 rounded-2xl bg-rose-500 hover:bg-rose-400 text-white font-bold text-sm"
+            >
+              Stop Camera Stream
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

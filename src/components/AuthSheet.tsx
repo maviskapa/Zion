@@ -205,27 +205,34 @@ export const AuthSheet: React.FC<AuthSheetProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-md p-0 sm:p-4">
-      <div className="w-full max-w-md rounded-t-[28px] sm:rounded-[28px] bg-[#16161E]/95 backdrop-blur-2xl border border-white/15 p-5 sm:p-6 max-h-[92vh] overflow-y-auto shadow-2xl">
-        <div className="w-10 h-1 rounded-full bg-white/25 mx-auto mb-3 sm:hidden" />
-        <div className="flex items-center justify-between mb-4">
-          <h2 className="font-display text-xl font-bold text-white">
-            {mode === 'verify_phone'
-              ? 'Verify +260 phone'
-              : mode === 'admin'
-              ? 'Admin access'
-              : mode === 'register'
-              ? 'Join zoin'
-              : 'Sign in to zoin'}
-          </h2>
-          <button
-            onClick={onClose}
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-white/70 hover:bg-white/10 hover:text-white ios-press"
-            aria-label="Close"
-          >
-            <X className="h-5 w-5" />
-          </button>
-        </div>
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={mode === 'verify_phone' ? 'Verify +260 phone' : mode === 'admin' ? 'Admin access' : mode === 'register' ? 'Join zoin' : 'Sign in to zoin'}
+      className="fixed inset-0 z-[75] bg-[#0B0A12]/97 backdrop-blur-2xl flex flex-col justify-between overflow-y-auto text-white"
+    >
+      <div className="w-full max-w-3xl mx-auto px-5 pt-5 pb-3 flex items-center justify-between gap-3 border-b border-white/10 shrink-0">
+        <h2 className="font-display text-xl sm:text-2xl font-extrabold text-white">
+          {mode === 'verify_phone'
+            ? 'Verify +260 phone'
+            : mode === 'admin'
+            ? 'Admin access'
+            : mode === 'register'
+            ? 'Join zoin'
+            : 'Sign in to zoin'}
+        </h2>
+        <button
+          type="button"
+          onClick={onClose}
+          className="min-h-[44px] min-w-[44px] px-3 flex items-center justify-center gap-1.5 rounded-2xl bg-white/10 text-xs font-bold text-white/85 hover:bg-white/20 hover:text-white ios-press"
+          aria-label="Close"
+        >
+          <X className="h-4 w-4" />
+          <span>Close</span>
+        </button>
+      </div>
+      <div className="flex-1 w-full max-w-md mx-auto px-5 py-6 flex flex-col justify-center">
+        <div className="w-full rounded-[28px] bg-[#16161E]/95 border border-white/15 p-5 sm:p-6 shadow-2xl">
 
         {mode !== 'verify_phone' && (
           <div className="grid grid-cols-2 gap-1 p-1 rounded-2xl ios-segmented mb-5">
@@ -563,7 +570,9 @@ export const AuthSheet: React.FC<AuthSheetProps> = ({
             </button>
           </form>
         )}
+        </div>
       </div>
+      <div className="w-full max-w-3xl mx-auto px-5 pb-6 shrink-0" />
     </div>
   );
 };

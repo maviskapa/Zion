@@ -248,26 +248,31 @@ export const ShopTab: React.FC<ShopTabProps> = ({ data, token, lowData, onRefres
         </div>
       )}
 
-      {/* Sealed Bid Modal */}
+      {/* Full-Screen Sealed Bid Overlay */}
       {activeItem && (
-        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-md p-0 sm:p-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={activeItem.myBid ? 'Raise sealed bid' : 'Place sealed bid'}
+          className="fixed inset-0 z-[75] bg-[#0B0A12]/97 backdrop-blur-2xl flex flex-col justify-between overflow-y-auto text-white"
+        >
+          <div className="w-full max-w-3xl mx-auto px-5 pt-5 pb-3 flex items-center justify-between gap-3 border-b border-white/10 shrink-0">
+            <h3 className="font-display text-xl font-extrabold text-white">
+              {activeItem.myBid ? 'Raise sealed bid' : 'Place sealed bid'}
+            </h3>
+            <button
+              type="button"
+              onClick={() => setActiveItem(null)}
+              className="min-h-[44px] px-3.5 rounded-2xl bg-white/10 hover:bg-white/20 text-xs font-bold text-white ios-press"
+            >
+              Close
+            </button>
+          </div>
+          <div className="flex-1 w-full max-w-md mx-auto px-5 py-6 flex flex-col justify-center">
           <form
             onSubmit={handlePlaceBid}
-            className="w-full max-w-md rounded-t-[28px] sm:rounded-[28px] bg-[#16161E]/95 backdrop-blur-2xl border border-white/15 p-5 sm:p-6 space-y-4 shadow-2xl"
+            className="w-full rounded-[28px] bg-[#16161E]/95 border border-white/15 p-5 sm:p-6 space-y-4 shadow-2xl"
           >
-            <div className="w-10 h-1 rounded-full bg-white/25 mx-auto sm:hidden" />
-            <div className="flex items-center justify-between">
-              <h3 className="font-display text-lg font-bold text-white">
-                {activeItem.myBid ? 'Raise sealed bid' : 'Place sealed bid'}
-              </h3>
-              <button
-                type="button"
-                onClick={() => setActiveItem(null)}
-                className="min-h-[40px] px-3 rounded-xl text-xs text-white/75 hover:bg-white/10 ios-press"
-              >
-                Cancel
-              </button>
-            </div>
 
             <div className="text-xs text-[#B9AECB] space-y-1">
               <div className="font-semibold text-white text-sm">{activeItem.title}</div>
@@ -309,6 +314,8 @@ export const ShopTab: React.FC<ShopTabProps> = ({ data, token, lowData, onRefres
               {busy ? 'Locking in escrow...' : 'Confirm sealed bid'}
             </button>
           </form>
+          </div>
+          <div className="w-full max-w-3xl mx-auto px-5 pb-6 shrink-0" />
         </div>
       )}
     </div>

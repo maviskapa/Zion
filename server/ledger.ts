@@ -227,7 +227,7 @@ export function getUserDailyGBuzzEarned(db: DatabaseSync, userId: number, dayKey
     SELECT COALESCE(SUM(delta), 0) as total
     FROM ledger_entries
     WHERE user_id = ? AND currency = 'GBUZZ' AND delta > 0
-      AND entry_type IN ('RADIO_LISTEN', 'SPONSOR_ENGAGE')
+      AND entry_type IN ('RADIO_LISTEN', 'SPONSOR_ENGAGE', 'BRAND_LIVE_WATCH')
       AND substr(created_at, 1, 10) = ?
   `).get(userId, dayKey) as { total: number };
   return row.total;

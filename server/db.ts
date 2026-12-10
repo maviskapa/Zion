@@ -1,6 +1,15 @@
 import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
 import path from 'node:path';
+import fs from 'node:fs';
+import {
+  BROADCAST_PACK_DATE_DEFAULT,
+  DEFAULT_24H_BROADCAST_PACK,
+  HourlyBroadcastScriptBlock,
+  STANDARD_60MIN_CLOCK_DEFAULT,
+  VERIFIED_DEC_2026_FACTS,
+} from './broadcastSchedulePack.ts';
+import { isUuidOrHashString } from './musicMetadata.ts';
 
 export type UserRole = 'shopper' | 'brand' | 'admin';
 
@@ -266,7 +275,12 @@ export function createDatabase(dbPath?: string): DatabaseSync {
       low_data_size_bytes INTEGER,
       album_name TEXT,
       genre TEXT,
-      uploaded_by INTEGER REFERENCES users(id)
+      uploaded_by INTEGER REFERENCES users(id),
+      audio_sha256 TEXT,
+      release_year INTEGER,
+      is_explicit INTEGER NOT NULL DEFAULT 0,
+      rights_owner TEXT,
+      status TEXT NOT NULL DEFAULT 'approved' CHECK (status IN ('approved', 'pending_review', 'archived'))
     );
 
     CREATE TABLE IF NOT EXISTS playlists (
@@ -355,6 +369,9 @@ export function createDatabase(dbPath?: string): DatabaseSync {
       impressions_count INTEGER NOT NULL DEFAULT 0,
       clicks_count INTEGER NOT NULL DEFAULT 0,
       source_urls_json TEXT NOT NULL DEFAULT '[]',
+      gallery_images_json TEXT NOT NULL DEFAULT '[]',
+      matched_genres_json TEXT NOT NULL DEFAULT '[]',
+      music_correlation_note TEXT,
       ai_prompt TEXT,
       is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
       created_by INTEGER REFERENCES users(id),
@@ -474,6 +491,44 @@ export function createDatabase(dbPath?: string): DatabaseSync {
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
+    CREATE TABLE IF NOT EXISTS radio_music_dayparts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      start_hour INTEGER NOT NULL CHECK (start_hour >= 0 AND start_hour <= 23),
+      end_hour INTEGER NOT NULL CHECK (end_hour >= 0 AND end_hour <= 23),
+      genres_json TEXT NOT NULL DEFAULT '[]',
+      track_ids_json TEXT NOT NULL DEFAULT '[]',
+      shuffle_mode INTEGER NOT NULL DEFAULT 0 CHECK (shuffle_mode IN (0, 1)),
+      is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS radio_24h_schedule (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      hour_index INTEGER NOT NULL UNIQUE CHECK (hour_index >= 0 AND hour_index <= 23),
+      time_window TEXT NOT NULL,
+      channel_slug TEXT NOT NULL,
+      show_title TEXT NOT NULL,
+      hosts_label TEXT NOT NULL,
+      host_one_name TEXT NOT NULL,
+      host_two_name TEXT,
+      is_voice_track INTEGER NOT NULL DEFAULT 0 CHECK (is_voice_track IN (0, 1)),
+      interaction_mode TEXT NOT NULL DEFAULT 'ai_dual' CHECK (interaction_mode IN ('ai_dual', 'ai_live_interview')),
+      language_focus TEXT NOT NULL DEFAULT 'English',
+      segment1_script TEXT NOT NULL,
+      segment2_script TEXT NOT NULL,
+      segment3_script TEXT NOT NULL,
+      segment4_script TEXT NOT NULL,
+      pod_a TEXT NOT NULL,
+      pod_b TEXT NOT NULL,
+      pod_c TEXT NOT NULL,
+      verified_facts_json TEXT NOT NULL DEFAULT '[]',
+      use_verbatim INTEGER NOT NULL DEFAULT 1 CHECK (use_verbatim IN (0, 1)),
+      is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
     CREATE TABLE IF NOT EXISTS creator_payouts (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       artist_id INTEGER NOT NULL REFERENCES artists(id),
@@ -502,6 +557,69 @@ export function createDatabase(dbPath?: string): DatabaseSync {
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
+    CREATE TABLE IF NOT EXISTS brand_live_streams (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      brand_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      brand_name TEXT NOT NULL,
+      campaign_id INTEGER REFERENCES campaigns(id) ON DELETE SET NULL,
+      title TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      category TEXT NOT NULL DEFAULT 'Brand Showcase',
+      source_type TEXT NOT NULL DEFAULT 'youtube_live' CHECK (source_type IN ('youtube_live', 'direct_video', 'studio_camera')),
+      youtube_url TEXT,
+      youtube_video_id TEXT,
+      youtube_channel_id TEXT,
+      stream_url TEXT,
+      rtmp_ingest_url TEXT,
+      stream_key_masked TEXT,
+      thumbnail_url TEXT,
+      status TEXT NOT NULL DEFAULT 'scheduled' CHECK (status IN ('draft', 'scheduled', 'live', 'paused', 'ended')),
+      scheduled_start_at TEXT,
+      started_at TEXT,
+      ended_at TEXT,
+      gbuzz_per_min INTEGER NOT NULL DEFAULT 2 CHECK (gbuzz_per_min >= 0 AND gbuzz_per_min <= 50),
+      join_bonus_gbuzz INTEGER NOT NULL DEFAULT 2 CHECK (join_bonus_gbuzz >= 0 AND join_bonus_gbuzz <= 50),
+      max_gbuzz_per_viewer INTEGER NOT NULL DEFAULT 40 CHECK (max_gbuzz_per_viewer >= 0 AND max_gbuzz_per_viewer <= 500),
+      require_phone_verified INTEGER NOT NULL DEFAULT 0 CHECK (require_phone_verified IN (0, 1)),
+      is_featured INTEGER NOT NULL DEFAULT 0 CHECK (is_featured IN (0, 1)),
+      chat_enabled INTEGER NOT NULL DEFAULT 1 CHECK (chat_enabled IN (0, 1)),
+      viewer_count INTEGER NOT NULL DEFAULT 0,
+      peak_viewers INTEGER NOT NULL DEFAULT 0,
+      total_gbuzz_awarded INTEGER NOT NULL DEFAULT 0,
+      moderation_notes TEXT,
+      created_by INTEGER REFERENCES users(id),
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_brand_live_streams_brand ON brand_live_streams(brand_user_id, status);
+    CREATE INDEX IF NOT EXISTS idx_brand_live_streams_status ON brand_live_streams(status, is_featured DESC);
+
+    CREATE TABLE IF NOT EXISTS live_stream_viewers (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      stream_id INTEGER NOT NULL REFERENCES brand_live_streams(id) ON DELETE CASCADE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      joined_at TEXT NOT NULL DEFAULT (datetime('now')),
+      last_heartbeat_at TEXT NOT NULL DEFAULT (datetime('now')),
+      last_credited_at TEXT,
+      minutes_credited INTEGER NOT NULL DEFAULT 0,
+      gbuzz_earned INTEGER NOT NULL DEFAULT 0,
+      join_bonus_claimed INTEGER NOT NULL DEFAULT 0 CHECK (join_bonus_claimed IN (0, 1)),
+      day_key TEXT NOT NULL DEFAULT (substr(datetime('now'), 1, 10)),
+      UNIQUE (stream_id, user_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS live_stream_comments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      stream_id INTEGER NOT NULL REFERENCES brand_live_streams(id) ON DELETE CASCADE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      display_name TEXT NOT NULL,
+      body TEXT NOT NULL,
+      is_pinned INTEGER NOT NULL DEFAULT 0 CHECK (is_pinned IN (0, 1)),
+      is_deleted INTEGER NOT NULL DEFAULT 0 CHECK (is_deleted IN (0, 1)),
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
     -- Database-level trigger guards for exact monetary invariants
     CREATE TRIGGER IF NOT EXISTS trg_campaign_caps_update
     BEFORE UPDATE ON campaigns
@@ -524,12 +642,19 @@ export function createDatabase(dbPath?: string): DatabaseSync {
   if (!trackCols.includes('album_name')) db.exec(`ALTER TABLE tracks ADD COLUMN album_name TEXT;`);
   if (!trackCols.includes('genre')) db.exec(`ALTER TABLE tracks ADD COLUMN genre TEXT;`);
   if (!trackCols.includes('uploaded_by')) db.exec(`ALTER TABLE tracks ADD COLUMN uploaded_by INTEGER;`);
+  if (!trackCols.includes('audio_sha256')) db.exec(`ALTER TABLE tracks ADD COLUMN audio_sha256 TEXT;`);
+  if (!trackCols.includes('release_year')) db.exec(`ALTER TABLE tracks ADD COLUMN release_year INTEGER;`);
+  if (!trackCols.includes('is_explicit')) db.exec(`ALTER TABLE tracks ADD COLUMN is_explicit INTEGER NOT NULL DEFAULT 0;`);
+  if (!trackCols.includes('rights_owner')) db.exec(`ALTER TABLE tracks ADD COLUMN rights_owner TEXT;`);
+  if (!trackCols.includes('status')) db.exec(`ALTER TABLE tracks ADD COLUMN status TEXT NOT NULL DEFAULT 'approved';`);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_tracks_audio_sha256 ON tracks(audio_sha256);`);
 
   const plCols = (db.prepare(`PRAGMA table_info(playlists)`).all() as Array<{ name: string }>).map((c) => c.name);
   if (!plCols.includes('cover_image_url')) db.exec(`ALTER TABLE playlists ADD COLUMN cover_image_url TEXT;`);
 
   const showCols = (db.prepare(`PRAGMA table_info(radio_shows)`).all() as Array<{ name: string }>).map((c) => c.name);
   if (!showCols.includes('presenter_voice')) db.exec(`ALTER TABLE radio_shows ADD COLUMN presenter_voice TEXT NOT NULL DEFAULT 'Kore';`);
+  if (!showCols.includes('audio_url')) db.exec(`ALTER TABLE radio_shows ADD COLUMN audio_url TEXT;`);
 
   const chCols = (db.prepare(`PRAGMA table_info(radio_channels)`).all() as Array<{ name: string }>).map((c) => c.name);
   if (!chCols.includes('interaction_mode')) db.exec(`ALTER TABLE radio_channels ADD COLUMN interaction_mode TEXT NOT NULL DEFAULT 'ai_dual';`);
@@ -546,6 +671,9 @@ export function createDatabase(dbPath?: string): DatabaseSync {
   if (!adCols.includes('daypart_tier')) db.exec(`ALTER TABLE radio_adverts ADD COLUMN daypart_tier TEXT DEFAULT 'standard';`);
   if (!adCols.includes('impressions_count')) db.exec(`ALTER TABLE radio_adverts ADD COLUMN impressions_count INTEGER NOT NULL DEFAULT 0;`);
   if (!adCols.includes('clicks_count')) db.exec(`ALTER TABLE radio_adverts ADD COLUMN clicks_count INTEGER NOT NULL DEFAULT 0;`);
+  if (!adCols.includes('gallery_images_json')) db.exec(`ALTER TABLE radio_adverts ADD COLUMN gallery_images_json TEXT NOT NULL DEFAULT '[]';`);
+  if (!adCols.includes('matched_genres_json')) db.exec(`ALTER TABLE radio_adverts ADD COLUMN matched_genres_json TEXT NOT NULL DEFAULT '[]';`);
+  if (!adCols.includes('music_correlation_note')) db.exec(`ALTER TABLE radio_adverts ADD COLUMN music_correlation_note TEXT;`);
 
   const epCols = (db.prepare(`PRAGMA table_info(radio_channel_episodes)`).all() as Array<{ name: string }>).map((c) => c.name);
   if (!epCols.includes('topic_id')) db.exec(`ALTER TABLE radio_channel_episodes ADD COLUMN topic_id INTEGER;`);
@@ -555,6 +683,9 @@ export function createDatabase(dbPath?: string): DatabaseSync {
   if (!epCols.includes('commercial_script_text')) db.exec(`ALTER TABLE radio_channel_episodes ADD COLUMN commercial_script_text TEXT;`);
   if (!epCols.includes('commercial_audio_base64')) db.exec(`ALTER TABLE radio_channel_episodes ADD COLUMN commercial_audio_base64 TEXT;`);
   if (!epCols.includes('commercial_advert_id')) db.exec(`ALTER TABLE radio_channel_episodes ADD COLUMN commercial_advert_id INTEGER;`);
+  if (!epCols.includes('audio_url')) db.exec(`ALTER TABLE radio_channel_episodes ADD COLUMN audio_url TEXT;`);
+  if (!epCols.includes('part2_audio_url')) db.exec(`ALTER TABLE radio_channel_episodes ADD COLUMN part2_audio_url TEXT;`);
+  if (!epCols.includes('commercial_audio_url')) db.exec(`ALTER TABLE radio_channel_episodes ADD COLUMN commercial_audio_url TEXT;`);
 
   const recCols = (db.prepare(`PRAGMA table_info(receipts)`).all() as Array<{ name: string }>).map((c) => c.name);
   if (!recCols.includes('receipt_time')) db.exec(`ALTER TABLE receipts ADD COLUMN receipt_time TEXT;`);
@@ -572,6 +703,10 @@ export function createDatabase(dbPath?: string): DatabaseSync {
   ensureRadioChannelDefaults(db);
   ensureRadioChannelTopicDefaults(db);
   ensureNetworkBookingsDefaults(db);
+  ensureRadioMusicDaypartsDefaults(db);
+  ensure24HourBroadcastSchedule(db);
+  ensureBrandLiveStreamsDefaults(db);
+  repairAndRecoverTracksDb(db);
   return db;
 }
 
@@ -615,6 +750,20 @@ function seedInitialData(db: DatabaseSync) {
     ['high_demand_bidder_threshold', '3', 'Minimum sealed bidders to show High Demand badge'],
     ['artist_tip_min_gbuzz', '5', 'Minimum GBuzz tip to a Zambian artist'],
     ['radio_preset_mood', 'Lusaka Evening Groove', 'Current AI radio show mood preset'],
+    ['live_music_queue_mode', 'scheduled', 'Live music rotation mode: scheduled, manual, or all_shuffled'],
+    ['live_music_manual_queue', '[]', 'Ordered JSON array of track IDs pinned for Zoin Live Music Mix'],
+    ['live_music_anchor_epoch', '0', 'Unix epoch seconds anchoring synchronized live music playback'],
+    ['live_music_daypart_override_id', '', 'Optional active daypart ID overriding CAT time-of-day music schedule'],
+    ['broadcast_cat_hour_override', '', 'Optional CAT hour (0-23) override for testing/previewing the 24-hour script pack; blank uses live Lusaka CAT'],
+    ['broadcast_verbatim_mode', '1', 'When 1, AI TTS speaks admin-configured 24-hour script segments verbatim without rewriting'],
+    ['broadcast_pack_date', BROADCAST_PACK_DATE_DEFAULT, 'Display broadcast date label for the active 24-hour script pack'],
+    ['broadcast_clock_json', JSON.stringify(STANDARD_60MIN_CLOCK_DEFAULT), 'Editable 60-minute hourly clock and ad pod rotation structure JSON'],
+    ['live_video_gbuzz_per_min', '2', 'Default GBuzz earned per qualifying minute watching a live brand video stream'],
+    ['live_video_join_bonus_gbuzz', '2', 'Default instant GBuzz bonus awarded when a logged-in user joins a live brand stream'],
+    ['daily_live_video_minutes_cap', '60', 'Maximum rewarded live brand video watch minutes per shopper per day'],
+    ['live_video_require_phone_verified', '0', 'When 1, requires +260 SMS phone verification by default on new live video streams'],
+    ['live_video_youtube_default_channel_url', '', 'Default Google YouTube channel or Studio Live URL prefilled in admin live stream setup'],
+    ['live_video_rtmp_ingest_base', 'rtmp://a.rtmp.youtube.com/live2', 'Default YouTube / RTMP ingest server endpoint displayed during admin live setup'],
   ];
 
   const insertSetting = db.prepare(
@@ -937,11 +1086,23 @@ function ensureRadioVisualDefaults(db: DatabaseSync) {
   };
 
   for (const [motif, url] of Object.entries(coverByMotif)) {
-    db.prepare(`UPDATE tracks SET cover_image_url = ? WHERE motif = ? AND (cover_image_url IS NULL OR cover_image_url = '')`).run(url, motif);
+    db.prepare(
+      `UPDATE tracks
+       SET cover_image_url = ?
+       WHERE motif = ?
+         AND (cover_image_url IS NULL OR cover_image_url = '')
+         AND uploaded_by IS NULL
+         AND (audio_url IS NULL OR audio_url NOT LIKE '/uploads/%')`
+    ).run(url, motif);
   }
-  db.prepare(`UPDATE tracks SET cover_image_url = ? WHERE cover_image_url IS NULL OR cover_image_url = ''`).run(
-    '/src/assets/images/album_cairo_sunset_1796492241983.jpg'
-  );
+  db.prepare(
+    `UPDATE tracks
+     SET cover_image_url = ?
+     WHERE (cover_image_url IS NULL OR cover_image_url = '')
+       AND uploaded_by IS NULL
+       AND (audio_url IS NULL OR audio_url NOT LIKE '/uploads/%')
+       AND lower(COALESCE(album_name, '')) != 'zoin studio vault'`
+  ).run('/src/assets/images/album_cairo_sunset_1796492241983.jpg');
 
   const adCount = (db.prepare('SELECT COUNT(*) as c FROM radio_adverts').get() as { c: number }).c;
   if (adCount === 0) {
@@ -1499,5 +1660,402 @@ function ensureNetworkBookingsDefaults(db: DatabaseSync) {
     );
   }
 }
+
+function ensureRadioMusicDaypartsDefaults(db: DatabaseSync) {
+  const count = (db.prepare('SELECT COUNT(*) as c FROM radio_music_dayparts').get() as { c: number }).c;
+  if (count > 0) return;
+
+  const insert = db.prepare(`
+    INSERT INTO radio_music_dayparts (name, start_hour, end_hour, genres_json, track_ids_json, shuffle_mode, is_active, sort_order)
+    VALUES (?, ?, ?, ?, '[]', 0, 1, ?)
+  `);
+
+  insert.run('Breakfast Drive (CAT)', 5, 10, JSON.stringify(['Zed Afro-Pop', 'Gospel', 'R&B / Soul']), 1);
+  insert.run('Midday Hustle (CAT)', 10, 15, JSON.stringify(['Zed Beats', 'Afrobeats', 'Kalindula']), 2);
+  insert.run('Evening Rush & Club Mix (CAT)', 15, 22, JSON.stringify(['Zed Beats', 'Zambian Hip-Hop', 'Amapiano', 'Zed Dancehall']), 3);
+  insert.run('Late Night Chill (CAT)', 22, 5, JSON.stringify(['R&B / Soul', 'Kalindula', 'Zed Afro-Pop', 'Zamrock']), 4);
+}
+
+function repairAndRecoverTracksDb(db: DatabaseSync) {
+  try {
+    const tracks = db.prepare('SELECT id, title, audio_url, genre FROM tracks').all() as Array<{
+      id: number;
+      title: string;
+      audio_url: string | null;
+      genre: string | null;
+    }>;
+
+    const updateTitleStmt = db.prepare('UPDATE tracks SET title = ? WHERE id = ?');
+
+    // Never delete persisted track records on startup; only sanitize strictly UUID/hex-hash titles.
+    for (const tr of tracks) {
+      if (isUuidOrHashString(tr.title)) {
+        const cleanTitle = `Zambian Track #${tr.id}`;
+        updateTitleStmt.run(cleanTitle, tr.id);
+      }
+    }
+
+    const uploadsRoot = path.resolve(
+      process.env.ZOIN_UPLOADS_DIR?.trim() || path.join(process.cwd(), 'public', 'uploads')
+    );
+    const musicDir = path.join(uploadsRoot, 'music');
+    if (fs.existsSync(musicDir)) {
+      const linkedRows = db
+        .prepare('SELECT audio_url, low_data_audio_url FROM tracks')
+        .all() as Array<{ audio_url: string | null; low_data_audio_url: string | null }>;
+      const linkedSet = new Set<string>();
+      for (const r of linkedRows) {
+        if (r.audio_url) linkedSet.add(r.audio_url);
+        if (r.low_data_audio_url) linkedSet.add(r.low_data_audio_url);
+      }
+
+      const files = fs.readdirSync(musicDir);
+      let recoveredCount = 0;
+      let fallbackArtistId: number | null = null;
+      const getFallbackArtistId = () => {
+        if (fallbackArtistId !== null) return fallbackArtistId;
+        const existingArtist = db
+          .prepare("SELECT id FROM artists WHERE lower(name) = lower('Zambian Artist') LIMIT 1")
+          .get() as { id: number } | undefined;
+        if (existingArtist) {
+          fallbackArtistId = existingArtist.id;
+          return fallbackArtistId;
+        }
+        const firstArtist = db.prepare('SELECT id FROM artists ORDER BY id ASC LIMIT 1').get() as { id: number } | undefined;
+        if (firstArtist) {
+          fallbackArtistId = firstArtist.id;
+          return fallbackArtistId;
+        }
+        const inserted = db
+          .prepare(
+            "INSERT INTO artists (name, city, genre, bio, accent_color) VALUES ('Zambian Artist', 'Lusaka', 'Zed Beats', 'Featured on Zoin Radio community rotation.', '#FB923C')"
+          )
+          .run();
+        fallbackArtistId = Number(inserted.lastInsertRowid);
+        return fallbackArtistId;
+      };
+
+      for (const name of files) {
+        if (!name.startsWith('std_') || !/\.m4a$/i.test(name)) continue;
+        const url = `/uploads/music/${name}`;
+        if (linkedSet.has(url)) continue;
+
+        const fullPath = path.join(musicDir, name);
+        let stat: fs.Stats;
+        try {
+          stat = fs.statSync(fullPath);
+          if (!stat.isFile() || stat.size < 1024) continue;
+        } catch {
+          continue;
+        }
+
+        const lowName = `low_${name.slice(4)}`;
+        const lowUrl = files.includes(lowName) ? `/uploads/music/${lowName}` : null;
+        let lowBytes: number | null = null;
+        if (lowUrl) {
+          try {
+            const lowStat = fs.statSync(path.join(musicDir, lowName));
+            if (lowStat.isFile()) lowBytes = lowStat.size;
+          } catch {
+            // ignore
+          }
+        }
+
+        const fallbackTitle = `Zambian Studio Track #${++recoveredCount}`;
+        const artistId = getFallbackArtistId();
+
+        db.prepare(
+          `INSERT INTO tracks (
+             artist_id, title, duration_sec, bpm, motif, plays_count,
+             cover_image_url, audio_url, low_data_audio_url, audio_size_bytes, low_data_size_bytes,
+             album_name, genre, status
+           ) VALUES (?, ?, 210, 108, 'copperbelt', 0, NULL, ?, ?, ?, ?, 'Zoin Studio Vault', 'Zed Beats', 'approved')`
+        ).run(artistId, fallbackTitle, url, lowUrl, stat.size, lowBytes);
+      }
+    }
+  } catch (err) {
+    console.error('Track repair & recovery error:', err);
+  }
+}
+
+export function ensure24HourBroadcastSchedule(db: DatabaseSync): void {
+  const insHour = db.prepare(`
+    INSERT INTO radio_24h_schedule (
+      hour_index, time_window, channel_slug, show_title, hosts_label,
+      host_one_name, host_two_name, is_voice_track, interaction_mode, language_focus,
+      segment1_script, segment2_script, segment3_script, segment4_script,
+      pod_a, pod_b, pod_c, verified_facts_json, use_verbatim, is_active
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(hour_index) DO NOTHING
+  `);
+
+  for (const h of DEFAULT_24H_BROADCAST_PACK) {
+    insHour.run(
+      h.hourIndex,
+      h.timeWindowLabel,
+      h.channelSlug,
+      h.showTitle,
+      h.hostsLabel,
+      h.hostOneName,
+      h.hostTwoName,
+      h.isVoiceTrack ? 1 : 0,
+      h.interactionMode,
+      h.languageFocus,
+      h.segment1Script,
+      h.segment2Script,
+      h.segment3Script,
+      h.segment4Script,
+      h.podA,
+      h.podB,
+      h.podC,
+      JSON.stringify(h.verifiedFactRefs),
+      h.useVerbatim ? 1 : 0,
+      h.isActive ? 1 : 0
+    );
+  }
+
+  const checkNews = db.prepare(`SELECT id FROM news_bulletins WHERE headline = ? LIMIT 1`);
+  const insNews = db.prepare(`INSERT INTO news_bulletins (headline, body, region) VALUES (?, ?, ?)`);
+  for (const fact of VERIFIED_DEC_2026_FACTS) {
+    if (!checkNews.get(fact.headline)) {
+      insNews.run(fact.headline, fact.body, fact.region);
+    }
+  }
+
+  const hasMtn = db.prepare(`SELECT id FROM radio_adverts WHERE lower(brand_name) LIKE '%mtn%' LIMIT 1`).get();
+  if (!hasMtn) {
+    db.prepare(`
+      INSERT INTO radio_adverts (
+        campaign_id, brand_name, title, body, image_url, duration_sec,
+        voice_style, cta_type, cta_value, daypart_tier, claim_code, juzzup_reward, source_urls_json, is_active
+      ) VALUES (NULL, ?, ?, ?, ?, 30, 'energetic', 'USSD', '*115#', 'morning_peak', 'MTNZOIN', 2, '[]', 1)
+    `).run(
+      'MTN Zambia',
+      'MTN MoMo & 5G Data Bundles',
+      'Dial *115# for instant MTN MoMo cash-outs and low-data streaming bundles built for Zoin Radio listeners across all 10 provinces.',
+      '/src/assets/images/channel_tech_startups_1796551098623.jpg'
+    );
+  }
+}
+
+export function get24HourScheduleRows(db: DatabaseSync): HourlyBroadcastScriptBlock[] {
+  const rows = db
+    .prepare(`SELECT * FROM radio_24h_schedule ORDER BY hour_index ASC`)
+    .all() as Array<Record<string, unknown>>;
+
+  const fallbackByHour = new Map(DEFAULT_24H_BROADCAST_PACK.map((b) => [b.hourIndex, b]));
+  return rows.map((r) => {
+    const idx = Number(r.hour_index);
+    const fb = fallbackByHour.get(idx);
+    let parsedRefs: string[] = [];
+    try {
+      parsedRefs = JSON.parse(String(r.verified_facts_json || '[]')) as string[];
+    } catch {
+      parsedRefs = fb?.verifiedFactRefs || [];
+    }
+    return {
+      hourIndex: idx,
+      timeWindowLabel: String(r.time_window || fb?.timeWindowLabel || ''),
+      channelSlug: String(r.channel_slug || fb?.channelSlug || 'zoin-music'),
+      fallbackChannelName: fb?.fallbackChannelName || String(r.channel_slug || 'Zoin Radio'),
+      showTitle: String(r.show_title || fb?.showTitle || ''),
+      hostsLabel: String(r.hosts_label || fb?.hostsLabel || ''),
+      hostOneName: String(r.host_one_name || fb?.hostOneName || 'DJ Mwape'),
+      hostTwoName: r.host_two_name ? String(r.host_two_name) : null,
+      isVoiceTrack: Number(r.is_voice_track) === 1,
+      interactionMode: String(r.interaction_mode) === 'ai_live_interview' ? 'ai_live_interview' : 'ai_dual',
+      languageFocus: String(r.language_focus || 'English'),
+      segment1Script: String(r.segment1_script || ''),
+      segment2Script: String(r.segment2_script || ''),
+      segment3Script: String(r.segment3_script || ''),
+      segment4Script: String(r.segment4_script || ''),
+      podA: String(r.pod_a || ''),
+      podB: String(r.pod_b || ''),
+      podC: String(r.pod_c || ''),
+      verifiedFactRefs: Array.isArray(parsedRefs) ? parsedRefs : [],
+      useVerbatim: Number(r.use_verbatim) === 1,
+      isActive: Number(r.is_active) === 1,
+    };
+  });
+}
+
+export function getEffectiveCatHourOverride(db: DatabaseSync): number | null {
+  try {
+    const row = db
+      .prepare(`SELECT value FROM settings WHERE key = 'broadcast_cat_hour_override'`)
+      .get() as { value: string } | undefined;
+    if (!row || !row.value || row.value.trim() === '') return null;
+    const n = Number(row.value.trim());
+    if (Number.isInteger(n) && n >= 0 && n <= 23) return n;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function ensureBrandLiveStreamsDefaults(db: DatabaseSync) {
+  try {
+    const existingCount = (db.prepare('SELECT COUNT(*) as c FROM brand_live_streams').get() as { c: number }).c;
+    if (existingCount > 0) return;
+
+    // Ensure a second distinct company brand account exists alongside Trade Kings so multi-company streaming is ready immediately
+    let tkBrand = db
+      .prepare(`SELECT id, company_name, display_name FROM users WHERE role = 'brand' ORDER BY id ASC LIMIT 1`)
+      .get() as { id: number; company_name: string | null; display_name: string } | undefined;
+
+    if (!tkBrand) {
+      const firstUser = db.prepare(`SELECT id, company_name, display_name FROM users ORDER BY id ASC LIMIT 1`).get() as
+        | { id: number; company_name: string | null; display_name: string }
+        | undefined;
+      if (!firstUser) return;
+      tkBrand = firstUser;
+    }
+
+    let zambeefBrand = db
+      .prepare(`SELECT id, company_name, display_name FROM users WHERE lower(email) = 'campaigns@zambeef.zm' OR lower(company_name) LIKE '%zambeef%' LIMIT 1`)
+      .get() as { id: number; company_name: string | null; display_name: string } | undefined;
+
+    if (!zambeefBrand) {
+      const zPass = hashPassword('zoin-zambeef-demo');
+      const zRes = db.prepare(`
+        INSERT INTO users (display_name, email, phone, phone_verified, role, password_hash, password_salt, language, main_gbuzz_balance, company_name, company_sector, qr_token)
+        VALUES (?, ?, ?, 1, 'brand', ?, ?, 'en', 0, ?, ?, ?)
+      `).run(
+        'Zambeef Products',
+        'campaigns@zambeef.zm',
+        '+260955445566',
+        zPass.hash,
+        zPass.salt,
+        'Zambeef Products PLC',
+        'Agribusiness & Retail Food',
+        'ZOIN-BRD-ZB-002'
+      );
+      zambeefBrand = {
+        id: Number(zRes.lastInsertRowid),
+        company_name: 'Zambeef Products PLC',
+        display_name: 'Zambeef Products',
+      };
+    }
+
+    let zanacoBrand = db
+      .prepare(`SELECT id, company_name, display_name FROM users WHERE lower(email) = 'digital@zanaco.co.zm' OR lower(company_name) LIKE '%zanaco%' LIMIT 1`)
+      .get() as { id: number; company_name: string | null; display_name: string } | undefined;
+
+    if (!zanacoBrand) {
+      const nPass = hashPassword('zoin-zanaco-demo');
+      const nRes = db.prepare(`
+        INSERT INTO users (display_name, email, phone, phone_verified, role, password_hash, password_salt, language, main_gbuzz_balance, company_name, company_sector, qr_token)
+        VALUES (?, ?, ?, 1, 'brand', ?, ?, 'en', 0, ?, ?, ?)
+      `).run(
+        'Zanaco Digital',
+        'digital@zanaco.co.zm',
+        '+260955778899',
+        nPass.hash,
+        nPass.salt,
+        'Zanaco Bank PLC',
+        'Banking & Mobile Finance',
+        'ZOIN-BRD-ZN-003'
+      );
+      zanacoBrand = {
+        id: Number(nRes.lastInsertRowid),
+        company_name: 'Zanaco Bank PLC',
+        display_name: 'Zanaco Digital',
+      };
+    }
+
+    const c1 = db.prepare(`SELECT id FROM campaigns WHERE status = 'active' AND lower(brand_name) LIKE '%trade%' LIMIT 1`).get() as { id: number } | undefined;
+    const c2 = db.prepare(`SELECT id FROM campaigns WHERE status = 'active' AND lower(brand_name) LIKE '%zambeef%' LIMIT 1`).get() as { id: number } | undefined;
+
+    const insStream = db.prepare(`
+      INSERT INTO brand_live_streams (
+        brand_user_id, brand_name, campaign_id, title, description, category,
+        source_type, youtube_url, youtube_video_id, youtube_channel_id, stream_url,
+        rtmp_ingest_url, stream_key_masked, thumbnail_url, status,
+        scheduled_start_at, started_at, gbuzz_per_min, join_bonus_gbuzz, max_gbuzz_per_viewer,
+        require_phone_verified, is_featured, chat_enabled, viewer_count, peak_viewers, total_gbuzz_awarded
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 1, 0, 0, 0)
+    `);
+
+    const nowIso = new Date().toISOString();
+    const inTwoHours = new Date(Date.now() + 2 * 3600_000).toISOString();
+
+    insStream.run(
+      tkBrand.id,
+      tkBrand.company_name || tkBrand.display_name,
+      c1?.id ?? null,
+      'Trade Kings Factory Floor & Boom Force Live Drop',
+      'Watch Trade Kings showcase Boom Detergent 2kg & Vuka Maheu bundles live from Lusaka Light Industrial Area. Earn GBuzz every minute while logged in!',
+      'FMCG & Retail',
+      'youtube_live',
+      'https://www.youtube.com/watch?v=jfKfPfyJRdk',
+      'jfKfPfyJRdk',
+      null,
+      'https://www.youtube.com/embed/jfKfPfyJRdk',
+      'rtmp://a.rtmp.youtube.com/live2',
+      'tk-live-••••-98a1',
+      '/src/assets/images/advert_boom_detergent_1796492243783.jpg',
+      'live',
+      nowIso,
+      nowIso,
+      2,
+      2,
+      40,
+      1
+    );
+
+    insStream.run(
+      zambeefBrand.id,
+      zambeefBrand.company_name || zambeefBrand.display_name,
+      c2?.id ?? null,
+      'Zambeef Farm-to-Table Kitchen & Zammilk Q&A',
+      'Live kitchen prep, cold-chain quality tour, and instant shopper GBuzz giveaways from Zambeef Products Lusaka.',
+      'Food & Agribusiness',
+      'youtube_live',
+      'https://www.youtube.com/watch?v=5qap5aO4i9A',
+      '5qap5aO4i9A',
+      null,
+      'https://www.youtube.com/embed/5qap5aO4i9A',
+      'rtmp://a.rtmp.youtube.com/live2',
+      'zb-live-••••-44c2',
+      '/src/assets/images/advert_zambeef_fresh_1796492244747.jpg',
+      'live',
+      nowIso,
+      nowIso,
+      3,
+      2,
+      45,
+      1
+    );
+
+    insStream.run(
+      zanacoBrand.id,
+      zanacoBrand.company_name || zanacoBrand.display_name,
+      null,
+      'Zanaco ZeePay SME Cashless Masterclass',
+      'Interactive SME mobile banking & MoMo merchant briefing live with Zanaco Digital specialists.',
+      'Finance & Fintech',
+      'youtube_live',
+      'https://www.youtube.com/watch?v=DWcJFNfaw9c',
+      'DWcJFNfaw9c',
+      null,
+      'https://www.youtube.com/embed/DWcJFNfaw9c',
+      'rtmp://a.rtmp.youtube.com/live2',
+      'zn-live-••••-71e9',
+      '/src/assets/images/channel_finance_markets_1796551098895.jpg',
+      'scheduled',
+      inTwoHours,
+      null,
+      2,
+      2,
+      30,
+      0
+    );
+  } catch (err) {
+    console.error('Brand live stream seeding error:', err);
+  }
+}
+
+
+
 
 

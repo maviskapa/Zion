@@ -13,6 +13,7 @@ import {
 } from './ledger.ts';
 import { ZAMBIAN_LANGUAGES, ZAMBIAN_PHONETIC_DICTIONARY } from './clock.ts';
 import { mixVoiceWithMusicBedWav } from './audio.ts';
+import { CANONICAL_MUSIC_GENRES, normalizeCanonicalGenre } from '../shared/musicGenres.ts';
 
 function getAiClient(): GoogleGenAI {
   if (!process.env.GEMINI_API_KEY) {
@@ -249,13 +250,45 @@ export async function synthesizeNaturalPresenterVoice(
       options.hostTwoVoice || options.hostTwoName || 'Kore',
       'cohost'
     );
-    const speakerOne = (options.hostOneName || p1.name).split(/\s+/)[0].replace(/[^a-zA-Z0-9_-]/g, '') || 'Host1';
-    const rawSpeakerTwo = (options.hostTwoName || p2.name).split(/\s+/)[0].replace(/[^a-zA-Z0-9_-]/g, '') || 'Host2';
+    const getSpeakerTag = (rawName: string, fallbackTag: string) => {
+      const tokens = rawName
+        .replace(/\(Voice-Track\)/gi, '')
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean);
+      const picked =
+        tokens.length >= 2 && /^(dj|dr\.?)$/i.test(tokens[0]) ? tokens[1] : tokens[0];
+      return (picked || fallbackTag).replace(/[^a-zA-Z0-9_-]/g, '') || fallbackTag;
+    };
+
+    const speakerOne = getSpeakerTag(options.hostOneName || p1.name, 'Host1');
+    const rawSpeakerTwo = getSpeakerTag(options.hostTwoName || p2.name, 'Host2');
     const speakerTwo = rawSpeakerTwo.toLowerCase() === speakerOne.toLowerCase() ? `${rawSpeakerTwo}2` : rawSpeakerTwo;
 
     const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const reOne = new RegExp(`^(?:${escapeRegex(speakerOne)}|${escapeRegex(options.hostOneName || speakerOne)}|mwape|host\\s*1)\\s*:\\s*`, 'i');
-    const reTwo = new RegExp(`^(?:${escapeRegex(speakerTwo)}|${escapeRegex(options.hostTwoName || speakerTwo)}|chipo|host\\s*2)\\s*:\\s*`, 'i');
+    const buildAliases = (fullName: string | undefined, tag: string, otherTag: string, defaultTokens: string[]) => {
+      const parts = new Set<string>([tag]);
+      if (fullName?.trim()) {
+        const cleanFull = fullName.replace(/\(Voice-Track\)/gi, '').trim();
+        parts.add(cleanFull);
+        for (const t of cleanFull.split(/\s+/)) {
+          if (t.length >= 2 && t.toLowerCase() !== otherTag.toLowerCase()) parts.add(t);
+        }
+      }
+      for (const dt of defaultTokens) {
+        if (dt.toLowerCase() !== otherTag.toLowerCase()) parts.add(dt);
+      }
+      return Array.from(parts).map(escapeRegex).join('|');
+    };
+
+    const reOne = new RegExp(
+      `^(?:${buildAliases(options.hostOneName, speakerOne, speakerTwo, ['host\\s*1'])})\\s*:\\s*`,
+      'i'
+    );
+    const reTwo = new RegExp(
+      `^(?:${buildAliases(options.hostTwoName, speakerTwo, speakerOne, ['host\\s*2'])})\\s*:\\s*`,
+      'i'
+    );
 
     const lines = scriptText
       .split('\n')
@@ -369,6 +402,10 @@ export async function generateRadioShowWithGemini(params: {
   includeAudio: boolean;
   dualHost?: boolean;
   preferredVoice?: string;
+  hostOneName?: string | null;
+  hostTwoName?: string | null;
+  hostTwoVoice?: string | null;
+  verbatimScriptText?: string | null;
 }): Promise<{
   title: string;
   scriptText: string;
@@ -377,9 +414,43 @@ export async function generateRadioShowWithGemini(params: {
   presenterVoice: string;
   audioBase64: string | null;
 }> {
-  const ai = getAiClient();
-  const persona = pickPresenterPersona(params.preferredVoice, `${params.hourSlot}:${Date.now()}`);
+  const persona = pickPresenterPersona(params.preferredVoice || params.hostOneName, `${params.hourSlot}:${Date.now()}`);
+  const coHost = params.dualHost
+    ? pickPresenterPersona(params.hostTwoVoice || params.hostTwoName || 'Kore', 'cohost')
+    : null;
+  const hostOneLabel = params.hostOneName?.trim() || persona.name;
+  const hostTwoLabel = coHost ? params.hostTwoName?.trim() || coHost.name : null;
+  const presenterDisplay = params.dualHost && hostTwoLabel
+    ? `${hostOneLabel} & ${hostTwoLabel}`
+    : `${hostOneLabel} (AI)`;
 
+  if (params.verbatimScriptText?.trim()) {
+    const cleanScript = params.verbatimScriptText.trim();
+    const audioBase64 = params.includeAudio
+      ? await synthesizeNaturalPresenterVoice(cleanScript, {
+          dualHost: Boolean(params.dualHost && hostTwoLabel),
+          mood: params.mood,
+          voiceName: persona.voice,
+          hostOneName: hostOneLabel,
+          hostOneVoice: persona.voice,
+          hostTwoName: hostTwoLabel || undefined,
+          hostTwoVoice: coHost?.voice,
+        })
+      : null;
+
+    return {
+      title: params.showTitle?.trim() || params.mood,
+      scriptText: cleanScript,
+      newsSummary:
+        params.newsBulletins.map((n) => `${n.headline}: ${n.body}`).join(' · ') ||
+        'Live verified Zoin Radio broadcast across Zambia.',
+      presenterName: presenterDisplay,
+      presenterVoice: persona.voice,
+      audioBase64,
+    };
+  }
+
+  const ai = getAiClient();
   const hostDirection = params.dualHost
     ? `Write a natural, lively 2-host dialogue between "Mwape:" and "Chipo:" (alternating 2-3 short natural turns each, including natural spoken cues like <breath> or |yeah|).`
     : `Write a warm, natural spoken broadcast script for solo host "${persona.name}" (${persona.tagline}). Include natural <breath> pauses and talk as if smoothly easing out of music on low volume in the background, sharing a quick vibe before handing right back to the music.`;
@@ -440,6 +511,10 @@ Return JSON with: title (catchy show title), scriptText (the spoken script), new
       dualHost: params.dualHost,
       mood: params.mood,
       voiceName: persona.voice,
+      hostOneName: hostOneLabel,
+      hostOneVoice: persona.voice,
+      hostTwoName: hostTwoLabel || undefined,
+      hostTwoVoice: coHost?.voice,
     });
   }
 
@@ -447,8 +522,8 @@ Return JSON with: title (catchy show title), scriptText (the spoken script), new
     title: params.showTitle?.trim() || parsed.title || params.mood,
     scriptText: parsed.scriptText,
     newsSummary: parsed.newsSummary,
-    presenterName: params.dualHost ? 'DJ Mwape & Chipo (AI)' : `${persona.name} (AI)`,
-    presenterVoice: params.dualHost ? 'Puck' : persona.voice,
+    presenterName: presenterDisplay,
+    presenterVoice: persona.voice,
     audioBase64,
   };
 }
@@ -460,6 +535,13 @@ export async function generateChannelPodcastEpisodeWithGemini(params: {
   topicTitle?: string;
   topicPrompt: string;
   scriptGuidance?: string | null;
+  verbatimPackage?: {
+    title: string;
+    summary: string;
+    part1Script: string;
+    commercialScript: string;
+    part2Script: string;
+  } | null;
   interactionMode?: 'ai_dual' | 'ai_live_interview';
   dualHost: boolean;
   hostOneName: string;
@@ -486,6 +568,59 @@ export async function generateChannelPodcastEpisodeWithGemini(params: {
   durationSec: number;
   sources: Array<{ title: string; uri: string }>;
 }> {
+  if (params.verbatimPackage && params.verbatimPackage.part1Script.trim()) {
+    const p1Persona = pickPresenterPersona(params.hostOneName || params.hostOneVoice);
+    const p2Persona = params.hostTwoName
+      ? pickPresenterPersona(params.hostTwoName || params.hostTwoVoice, 'cohost')
+      : null;
+    const useDual = Boolean(params.dualHost && params.hostTwoName);
+    const ttsOpts = {
+      dualHost: useDual,
+      mood: `${params.channelName} verbatim broadcast (${params.languageFocus || 'English'})`,
+      voiceName: p1Persona.voice,
+      hostOneName: params.hostOneName,
+      hostOneVoice: p1Persona.voice,
+      hostTwoName: params.hostTwoName || undefined,
+      hostTwoVoice: p2Persona?.voice || params.hostTwoVoice || undefined,
+    };
+
+    const part1Script = params.verbatimPackage.part1Script.trim();
+    const commercialScript = params.verbatimPackage.commercialScript.trim();
+    const part2Script = params.verbatimPackage.part2Script.trim();
+
+    const [audioBase64, commercialAudioBase64, part2AudioBase64] = await Promise.all([
+      synthesizeNaturalPresenterVoice(part1Script, ttsOpts),
+      synthesizeNaturalPresenterVoice(commercialScript, {
+        dualHost: false,
+        mood: 'crisp upbeat commercial radio spot',
+        voiceName: p1Persona.voice,
+      }).catch(() => null),
+      synthesizeNaturalPresenterVoice(part2Script, ttsOpts).catch(() => null),
+    ]);
+
+    if (!audioBase64) {
+      throw new Error(`Failed to synthesize verbatim podcast audio for ${params.channelName}`);
+    }
+
+    const totalWords =
+      part1Script.split(/\s+/).filter(Boolean).length +
+      part2Script.split(/\s+/).filter(Boolean).length +
+      commercialScript.split(/\s+/).filter(Boolean).length;
+
+    return {
+      title: params.verbatimPackage.title.trim(),
+      summary: params.verbatimPackage.summary.trim(),
+      scriptText: part1Script,
+      part2ScriptText: part2Script,
+      commercialScriptText: commercialScript,
+      audioBase64,
+      part2AudioBase64,
+      commercialAudioBase64,
+      durationSec: Math.max(90, Math.round((totalWords / 145) * 60)),
+      sources: [],
+    };
+  }
+
   const ai = getAiClient();
   const h1Short = params.hostOneName.split(/\s+/)[0] || 'Host1';
   const rawH2Short = (params.hostTwoName || 'Chipo').split(/\s+/)[0] || 'Host2';
@@ -723,6 +858,8 @@ export async function generateLiveInterviewTurnWithGemini(params: {
   presenterVoice: string;
   guestName: string;
   guestMessage?: string;
+  catTimeStr?: string | null;
+  catDaypart?: string | null;
   history?: Array<{ speaker: 'ai' | 'guest'; text: string }>;
 }): Promise<{ presenterReply: string; audioBase64: string }> {
   const ai = getAiClient();
@@ -731,7 +868,12 @@ export async function generateLiveInterviewTurnWithGemini(params: {
     .map((h) => `${h.speaker === 'ai' ? params.presenterName : params.guestName}: ${h.text}`)
     .join('\n');
 
+  const catTimeNote = params.catTimeStr
+    ? `Synchronized Lusaka CAT Time (UTC+2): ${params.catTimeStr}${params.catDaypart ? ` (${params.catDaypart})` : ''}.`
+    : '';
+
   const prompt = `You are ${params.presenterName}, the charismatic Zambian AI podcast presenter interviewing your tuned-in live guest "${params.guestName}" on "${params.channelName}" (${params.channelCategory}).
+${catTimeNote}
 Current Hour's Topic: ${params.topicTitle} — ${params.topicBrief}
 Recent exchange:
 ${convo || '(Interview starting now)'}
@@ -933,6 +1075,16 @@ export async function generateLivePresenterBreakWithGemini(params: {
   dualHost?: boolean;
   hostTwoName?: string | null;
   hostTwoVoice?: string | null;
+  catTimeStr?: string | null;
+  catDaypart?: string | null;
+  catWindowLabel?: string | null;
+  correlatedAdvert?: {
+    brandName: string;
+    title: string;
+    body: string;
+    claimCode?: string | null;
+    musicCorrelationNote?: string | null;
+  } | null;
 }): Promise<{
   spokenText: string;
   funFact: string;
@@ -1006,12 +1158,24 @@ export async function generateLivePresenterBreakWithGemini(params: {
     ? `LIVE LISTENER MESSAGES TO SHOUT OUT ON AIR:\n${shoutoutCtx}${shoutoutCtx && commentCtx ? '\n' : ''}${commentCtx}`
     : 'NO QUEUED SHOUT-OUTS RIGHT NOW — warmly greet listeners tuning in across Lusaka, Ndola, Kitwe, and Livingstone and invite them to drop a live shout-out in the pop-up box!';
 
+  const catTimeLine = params.catTimeStr
+    ? `SYNCHRONIZED LUSAKA TIME (CAT UTC+2): ${params.catTimeStr}${params.catDaypart ? ` · ${params.catDaypart}` : ''}${params.catWindowLabel ? ` · Slot ${params.catWindowLabel}` : ''}. Include an exact live time check ("${params.catTimeStr} Central African Time") or accurate greeting matching ${params.catTimeStr}—NEVER state a different hour or time of day!`
+    : '';
+
+  const brandTieInLine = params.correlatedAdvert
+    ? `CORRELATED BRAND FEATURE WHILE THIS TRACK PLAYS: Brand "${params.correlatedAdvert.brandName}" ("${params.correlatedAdvert.title}" — ${params.correlatedAdvert.body}${
+        params.correlatedAdvert.musicCorrelationNote ? ` | Vibe link: ${params.correlatedAdvert.musicCorrelationNote}` : ''
+      }${params.correlatedAdvert.claimCode ? ` | Promo code on player: ${params.correlatedAdvert.claimCode}` : ''}). Naturally weave a short, authentic 1-sentence shout-out connecting the energy of "${params.trackTitle}" (${params.genre || 'Zed Beats'}) to ${params.correlatedAdvert.brandName}!`
+    : '';
+
   const scriptPrompt =
     params.segmentType === 'news_bridge'
       ? `You are live on ${showBanner} while "${params.trackTitle}" by ${params.artistName} is fading gently down into low background music.
+${catTimeLine}
 ${dualDirection} ${sponsorMention}
+${brandTieInLine}
 Write a super natural, smooth 65-90 word talk-over segment:
-1. Smoothly ease over the low background beat without sounding abrupt ("Keeping this groove nice and low right behind us...").
+1. Smoothly ease over the low background beat without sounding abrupt ("Keeping this groove nice and low right behind us...") and mention the exact live CAT time (${params.catTimeStr || 'CAT'}).
 2. Share 2 crisp, engaging headlines pulled from these Zambian & international bulletins:
 ${bulletinCtx}
 Online info: ${onlineFacts.slice(0, 450)}
@@ -1019,22 +1183,26 @@ Online info: ${onlineFacts.slice(0, 450)}
 Return JSON { spokenText, funFact, newsHeadline }.`
       : params.segmentType === 'shoutout_interaction'
       ? `You are an energetic, warm, interactive live radio DJ on ${showBanner} while "${params.trackTitle}" by ${params.artistName} (${params.artistCity}) is ducked softly right underneath your voice.
+${catTimeLine}
 ${dualDirection} ${sponsorMention}
-Write a lively 65-90 word interactive DJ voiceover & listener shout-out break:
-1. Talk directly to the audience over the low groove ("Big love to everyone locked into ${showBanner} right now!").
+${brandTieInLine}
+Write a lively 65-90 word interactive DJ voiceover, time shout & listener shout-out break:
+1. Open with a crisp live CAT time shout matching ${params.catTimeStr || 'current CAT'} ("${params.catTimeStr || 'Live CAT'} right here on ${showBanner}!").
 2. Actively read and react to these live listener messages/shout-outs by name (or give warm shout-outs across Zambian towns and invite listeners to send their shout-out in the player):
 ${listenerContextBlock}
-3. Ask the listeners a fun quick vibe check question and hype bringing "${params.trackTitle}" back up to full volume ("Let's turn this beat back up — keep those shout-outs coming!").
+3. Ask the listeners a fun quick vibe check question, give a quick nod to the correlated brand if provided, and hype bringing "${params.trackTitle}" back up to full volume ("Let's turn this beat back up — keep those shout-outs coming!").
 Return JSON { spokenText, funFact, newsHeadline }.`
       : `You are live on ${showBanner} while "${params.trackTitle}" by ${params.artistName} (from ${params.artistCity}, genre: ${
           params.genre || 'Zed Afro-Pop'
         }) is playing softly on low volume in the background.
+${catTimeLine}
 ${dualDirection} ${sponsorMention}
+${brandTieInLine}
 Write a warm, charismatic 65-90 word interactive DJ talk-over:
-1. Smoothly talk right over the low beat — introduce "${params.trackTitle}" by ${params.artistName} like a real Zambian FM presenter.
+1. Smoothly talk right over the low beat — give a brief ${params.catTimeStr || 'CAT'} time shout and introduce "${params.trackTitle}" by ${params.artistName} like a real Zambian FM presenter.
 2. Share one genuinely cool music insight connecting this track or theme (${params.channelTopic || 'Zambian culture'}) from this online research:
 ${onlineFacts.slice(0, 450)}
-3. Give a quick live listener shout-out or prompt viewers to send a shout-out (${listenerContextBlock}) and hand seamlessly back into the music ("Turning the groove right back up — keep vibing on ${showBanner}!").
+3. Give a quick live listener shout-out or brand correlation mention (${listenerContextBlock}) and hand seamlessly back into the music ("Turning the groove right back up — keep vibing on ${showBanner}!").
 Return JSON { spokenText, funFact, newsHeadline }.`;
 
   const structuredResp = await ai.models.generateContent({
@@ -1090,6 +1258,178 @@ Return JSON { spokenText, funFact, newsHeadline }.`;
     presenterVoice: persona.voice,
     audioBase64,
     sources: sources.slice(0, 3),
+  };
+}
+
+export type ListenerInteractionIntent = 'chat' | 'shoutout' | 'song_request' | 'question' | 'vibe_check';
+
+export async function generateInteractivePresenterReplyWithGemini(params: {
+  channelName: string;
+  channelCategory: string;
+  channelFormat: 'music_mix' | 'podcast_talk';
+  presenterName?: string | null;
+  presenterVoice?: string | null;
+  dualHost?: boolean;
+  hostTwoName?: string | null;
+  hostTwoVoice?: string | null;
+  sponsorName?: string | null;
+  trackTitle?: string | null;
+  artistName?: string | null;
+  artistCity?: string | null;
+  genre?: string | null;
+  availableTracks?: Array<{ id: number; title: string; artistName: string; genre?: string | null }>;
+  topicTitle?: string | null;
+  topicBrief?: string | null;
+  listenerName: string;
+  listenerCity?: string | null;
+  listenerMessage: string;
+  intent: ListenerInteractionIntent;
+  catTimeStr?: string | null;
+  catDaypart?: string | null;
+  catWindowLabel?: string | null;
+  history?: Array<{ speaker: 'listener' | 'presenter'; text: string }>;
+}): Promise<{
+  spokenText: string;
+  actionNote: string | null;
+  suggestedTrackId: number | null;
+  presenterName: string;
+  presenterVoice: string;
+  audioBase64: string;
+}> {
+  const ai = getAiClient();
+  const persona = pickPresenterPersona(params.presenterVoice || params.presenterName);
+  const coHost = params.dualHost ? pickPresenterPersona(params.hostTwoVoice || params.hostTwoName || 'Kore', 'cohost') : null;
+  const hostOneLabel = params.presenterName?.trim() || persona.name;
+  const hostTwoLabel = coHost ? params.hostTwoName?.trim() || coHost.name : null;
+
+  const h1Short = hostOneLabel.split(/\s+/)[0] || 'Host1';
+  const rawH2Short = (hostTwoLabel || 'Chipo').split(/\s+/)[0] || 'Host2';
+  const h2Short = rawH2Short.toLowerCase() === h1Short.toLowerCase() ? `${rawH2Short}2` : rawH2Short;
+
+  const recentHistory = (params.history || [])
+    .slice(-6)
+    .map((h) => `${h.speaker === 'listener' ? params.listenerName : hostOneLabel}: ${h.text}`)
+    .join('\n');
+
+  const catalogLines =
+    params.channelFormat === 'music_mix' && (params.availableTracks || []).length > 0
+      ? (params.availableTracks || [])
+          .slice(0, 20)
+          .map((t) => `- ID ${t.id}: "${t.title}" by ${t.artistName}${t.genre ? ` (${t.genre})` : ''}`)
+          .join('\n')
+      : '';
+
+  const showContext =
+    params.channelFormat === 'podcast_talk'
+      ? `Show Mode: Podcast Talk on "${params.channelName}" (${params.channelCategory})
+Current Topic: "${params.topicTitle || params.channelName}"
+Topic Brief: ${params.topicBrief || 'Live Zambian listener discussion'}`
+      : `Show Mode: Live Music Mix on "${params.channelName}"
+Currently Playing: "${params.trackTitle || 'Zed Sunset Groove'}" by ${params.artistName || 'Zambian Collective'} (${params.artistCity || 'Lusaka'}, ${params.genre || 'Zed Afro-Pop'})
+Available Approved Tracks for Listener Requests:
+${catalogLines || '(No additional tracks listed)'}`;
+
+  const speakerDirective =
+    params.dualHost && coHost
+      ? `Write a lively, warm 2-to-4-line natural two-host exchange between "${h1Short}:" and "${h2Short}:" reacting directly to listener ${params.listenerName}${
+          params.listenerCity ? ` in ${params.listenerCity}` : ''
+        }. Use natural spoken cues like "|yeah|" or "<breath>".`
+      : `Speak directly on air as ${hostOneLabel} (${persona.tagline}), including one natural <breath> pause.`;
+
+  const intentDirective =
+    params.intent === 'shoutout'
+      ? `The listener sent a live ON-AIR SHOUT-OUT. Read their message with warmth and big Zambian FM radio energy, hype ${params.listenerName} by name, and celebrate their dedication.`
+      : params.intent === 'song_request'
+      ? `The listener is asking for a song, genre, or vibe change. If any track in Available Approved Tracks fits their request, set suggestedTrackId to that exact numeric ID and announce you are queuing it next! If none matches, acknowledge warmly and set suggestedTrackId to null.`
+      : params.intent === 'question'
+      ? `The listener asked a direct question about the show, song, artist, or topic. Answer them clearly, warmly, and insightfully on air, inviting them to keep chatting.`
+      : params.intent === 'vibe_check'
+      ? `Respond to the listener's vibe check energetically and ask them a quick fun follow-up back!`
+      : `Reply conversationally and warmly to the listener right on air, addressing ${params.listenerName} by name and keeping the studio dialogue alive.`;
+
+  const catTimeDirective = params.catTimeStr
+    ? `Synchronized Lusaka CAT Time (UTC+2): ${params.catTimeStr}${params.catDaypart ? ` (${params.catDaypart})` : ''}${params.catWindowLabel ? ` · Channel Slot ${params.catWindowLabel}` : ''}. Match ${params.catTimeStr} accurately in any greeting or time shout!`
+    : '';
+
+  const prompt = `You are live on Zoin Radio${params.sponsorName ? ` (powered by ${params.sponsorName})` : ''}.
+${catTimeDirective}
+${showContext}
+${speakerDirective}
+${intentDirective}
+
+Recent Listener Interaction:
+${recentHistory || '(First live message from this listener)'}
+
+New Live Message from ${params.listenerName}${params.listenerCity ? ` (${params.listenerCity})` : ''}:
+"${params.listenerMessage}"
+
+Guidelines:
+- Keep spokenText concise and punchy (45-85 words) so it feels immediate and conversational on live radio.
+- Always address "${params.listenerName}" naturally by name${params.catTimeStr ? ` and honor the live CAT time (${params.catTimeStr})` : ''}.
+- Never invent fake facts about unrelated topics; stay grounded in the current track/topic or general Zambian music & community warmth.
+- Only set suggestedTrackId to a numeric ID from Available Approved Tracks if on Music Mix and a track genuinely fits a request; otherwise set null.
+Return JSON with: spokenText, actionNote (short 2-5 word studio note), suggestedTrackId (integer or null).`;
+
+  const resp = await ai.models.generateContent({
+    model: 'gemini-4-hydrogen',
+    contents: prompt,
+    config: {
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          spokenText: { type: Type.STRING },
+          actionNote: { type: Type.STRING, nullable: true },
+          suggestedTrackId: { type: Type.INTEGER, nullable: true },
+        },
+        required: ['spokenText'],
+      },
+    },
+  });
+
+  const parsed = JSON.parse((resp.text || '{}').trim()) as {
+    spokenText?: string;
+    actionNote?: string | null;
+    suggestedTrackId?: number | null;
+  };
+
+  const spokenText = (parsed.spokenText || '').trim();
+  if (!spokenText) {
+    throw new Error('Live AI presenter did not return a spoken response.');
+  }
+
+  const validTrackIds = new Set((params.availableTracks || []).map((t) => t.id));
+  const suggestedTrackId =
+    typeof parsed.suggestedTrackId === 'number' && validTrackIds.has(parsed.suggestedTrackId)
+      ? parsed.suggestedTrackId
+      : null;
+
+  const audioBase64 = await synthesizeNaturalPresenterVoice(spokenText, {
+    dualHost: Boolean(params.dualHost && coHost),
+    voiceName: persona.voice,
+    mood: `${params.channelName} live listener interaction`,
+    hostOneName: hostOneLabel,
+    hostOneVoice: persona.voice,
+    hostTwoName: hostTwoLabel || undefined,
+    hostTwoVoice: coHost?.voice,
+  });
+
+  if (!audioBase64) {
+    throw new Error('Failed to synthesize live AI presenter voice response.');
+  }
+
+  const displayHosts =
+    params.dualHost && coHost
+      ? `${hostOneLabel} & ${hostTwoLabel || coHost.name}`
+      : `${hostOneLabel} (AI)`;
+
+  return {
+    spokenText,
+    actionNote: parsed.actionNote?.trim() || null,
+    suggestedTrackId,
+    presenterName: displayHosts,
+    presenterVoice: persona.voice,
+    audioBase64,
   };
 }
 
@@ -1577,57 +1917,496 @@ export interface GeneratedAdvertDraft {
   body: string;
   suggestedCode: string;
   imageUrl: string;
+  galleryImageUrls: string[];
+  matchedGenres: string[];
+  musicCorrelationNote: string;
+  voiceoverScript?: string;
+  imageFitSummary?: string;
   imagePrompt: string;
   sourceUrls: Array<{ title: string; uri: string }>;
 }
 
-export async function generateRadioAdvertWithGemini(params: {
-  topic: string;
-  brandName?: string;
-  claimCode?: string;
-}): Promise<GeneratedAdvertDraft> {
-  const ai = getAiClient();
+async function loadImageAsInlineDataPart(
+  rawUrl: string
+): Promise<{ inlineData: { mimeType: string; data: string } } | null> {
+  const clean = (rawUrl || '').trim();
+  if (!clean) return null;
 
-  // Step 1: Pull real information from the internet via Google Search grounding
-  const researchResp = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: `Research current products, promotions, retail highlights, and brand positioning in Zambia for: "${params.topic}"${
-      params.brandName ? ` (Brand: ${params.brandName})` : ''
-    }. Summarize the key verifiable selling points, packaging or product look, and shopper appeal concisely.`,
-    config: {
-      tools: [{ googleSearch: {} }],
-    },
-  });
+  if (clean.startsWith('data:image/')) {
+    const match = /^data:(image\/(?:png|jpeg|jpg|webp));base64,(.+)$/s.exec(clean);
+    if (!match) return null;
+    const mimeType = match[1] === 'image/jpg' ? 'image/jpeg' : match[1];
+    return { inlineData: { mimeType, data: match[2] } };
+  }
 
-  const researchSummary = (researchResp.text || params.topic).trim();
-  const chunks = researchResp.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
-  const sourceUrls: Array<{ title: string; uri: string }> = [];
-  const seenUris = new Set<string>();
-  for (const c of chunks) {
-    const uri = (c as { web?: { uri?: string; title?: string } })?.web?.uri;
-    const title = (c as { web?: { uri?: string; title?: string } })?.web?.title;
-    if (uri && !seenUris.has(uri)) {
-      seenUris.add(uri);
-      sourceUrls.push({ title: title || uri, uri });
+  const inferMime = (filePath: string) => {
+    const ext = path.extname(filePath).toLowerCase();
+    if (ext === '.png') return 'image/png';
+    if (ext === '.webp') return 'image/webp';
+    return 'image/jpeg';
+  };
+
+  if (clean.startsWith('/uploads/')) {
+    const uploadsRoot = path.resolve(process.env.ZOIN_UPLOADS_DIR?.trim() || path.join(process.cwd(), 'public', 'uploads'));
+    const rel = clean.slice('/uploads/'.length).replace(/^\/+/, '');
+    const resolved = path.resolve(uploadsRoot, rel);
+    const relative = path.relative(uploadsRoot, resolved);
+    if (relative.startsWith('..') || path.isAbsolute(relative)) return null;
+    if (!fs.existsSync(resolved)) return null;
+    const stat = fs.statSync(resolved);
+    if (!stat.isFile() || stat.size > 6 * 1024 * 1024) return null;
+    return {
+      inlineData: {
+        mimeType: inferMime(resolved),
+        data: fs.readFileSync(resolved).toString('base64'),
+      },
+    };
+  }
+
+  if (clean.startsWith('/src/assets/') || clean.startsWith('/assets/')) {
+    const roots = [path.resolve(process.cwd(), 'src', 'assets'), path.resolve(process.cwd(), 'public', 'assets')];
+    const rel = clean.startsWith('/src/assets/') ? clean.slice('/src/assets/'.length) : clean.slice('/assets/'.length);
+    for (const root of roots) {
+      const resolved = path.resolve(root, rel.replace(/^\/+/, ''));
+      const relative = path.relative(root, resolved);
+      if (!relative.startsWith('..') && !path.isAbsolute(relative) && fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+        return {
+          inlineData: {
+            mimeType: inferMime(resolved),
+            data: fs.readFileSync(resolved).toString('base64'),
+          },
+        };
+      }
+    }
+    return null;
+  }
+
+  if (clean.startsWith('https://')) {
+    try {
+      const safe = await isSafePublicHttpsUrl(clean);
+      if (!safe) return null;
+      const res = await fetch(safe.toString(), { signal: AbortSignal.timeout(5000), redirect: 'follow' });
+      if (!res.ok) return null;
+      const ctype = (res.headers.get('content-type') || 'image/jpeg').split(';')[0].trim().toLowerCase();
+      if (!ctype.startsWith('image/')) return null;
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (!buf.length || buf.length > 6 * 1024 * 1024) return null;
+      return {
+        inlineData: {
+          mimeType: ctype === 'image/jpg' ? 'image/jpeg' : ctype,
+          data: buf.toString('base64'),
+        },
+      };
+    } catch {
+      return null;
     }
   }
 
-  // Step 2: Structure crisp advert copy and art direction from the grounded research
-  const copyResp = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: `Based on this internet research about a brand/product promotion for Zambian shoppers on Zoin Radio:
+  return null;
+}
+
+const modelCooldownUntil = new Map<string, number>();
+let googleSearchCooldownUntil = 0;
+
+function isTransientGeminiError(err: unknown): boolean {
+  const status = (err as { status?: number })?.status;
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return (
+    status === 429 ||
+    status === 503 ||
+    status === 500 ||
+    status === 404 ||
+    status === 408 ||
+    /429|503|504|RESOURCE_EXHAUSTED|UNAVAILABLE|high demand|NOT_FOUND|timed out|AbortError/i.test(msg)
+  );
+}
+
+async function runWithTimeout<T>(fn: (signal: AbortSignal) => Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      fn(controller.signal),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(new Error(`${label} timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function generateContentWithModelFallback(
+  ai: GoogleGenAI,
+  buildParams: (model: string) => Parameters<typeof ai.models.generateContent>[0],
+  models: string[] = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'],
+  options?: { timeoutMs?: number; cooldownMs?: number }
+) {
+  const timeoutMs = options?.timeoutMs ?? 8_000;
+  const cooldownMs = options?.cooldownMs ?? 3 * 60_000;
+  const now = Date.now();
+  const activeModels = models.filter((m) => (modelCooldownUntil.get(m) || 0) <= now);
+  const candidates = activeModels.length > 0 ? activeModels : models;
+
+  let lastErr: unknown;
+  for (let i = 0; i < candidates.length; i += 1) {
+    const model = candidates[i];
+    try {
+      return await runWithTimeout(
+        (signal) => {
+          const base = buildParams(model);
+          return ai.models.generateContent({
+            ...base,
+            config: {
+              ...(base.config || {}),
+              abortSignal: signal,
+            },
+          });
+        },
+        timeoutMs,
+        `Gemini(${model})`
+      );
+    } catch (err) {
+      lastErr = err;
+      const transient = isTransientGeminiError(err);
+      if (transient) {
+        modelCooldownUntil.set(model, Date.now() + cooldownMs);
+      }
+      const hasNext = i < candidates.length - 1;
+      if (hasNext && transient) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('Gemini request failed');
+}
+
+function cleanAdvertSearchQuery(rawQuery: string, fallback = 'Zambian retail brand product'): string {
+  const cleaned = rawQuery
+    .replace(/\b(unbranded|generic|unknown|no brand|untitled|placeholder|n\/a)\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const base = cleaned || fallback;
+  return base.toLowerCase().includes('zambia') ? base : `${base} Zambia`;
+}
+
+function decodeHtmlXmlEntities(input: string): string {
+  return input
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractXmlItems(xml: string, limit = 6): Array<{ title: string; uri: string; snippet: string }> {
+  const out: Array<{ title: string; uri: string; snippet: string }> = [];
+  const itemMatches = xml.matchAll(/<item\b[^>]*>([\s\S]*?)<\/item>/gi);
+  for (const m of itemMatches) {
+    const block = m[1];
+    const titleRaw = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(block)?.[1] || '';
+    const linkRaw = /<link\b[^>]*>([\s\S]*?)<\/link>/i.exec(block)?.[1] || '';
+    const descRaw = /<description\b[^>]*>([\s\S]*?)<\/description>/i.exec(block)?.[1] || '';
+    const title = decodeHtmlXmlEntities(titleRaw);
+    const uri = decodeHtmlXmlEntities(linkRaw);
+    const snippet = decodeHtmlXmlEntities(descRaw);
+    if (title && /^https?:\/\//i.test(uri)) {
+      out.push({ title, uri, snippet });
+      if (out.length >= limit) break;
+    }
+  }
+  return out;
+}
+
+async function searchLiveWebSources(
+  queries: string[]
+): Promise<{ factsText: string; sources: Array<{ title: string; uri: string }> }> {
+  const cleanQueries = Array.from(new Set(queries.map((q) => q.trim()).filter(Boolean))).slice(0, 2);
+  if (cleanQueries.length === 0) return { factsText: '', sources: [] };
+
+  const collected: Array<{ title: string; uri: string; snippet: string }> = [];
+  const seenUris = new Set<string>();
+  const pushResult = (title: string, uri: string, snippet: string) => {
+    const cleanUri = (uri || '').trim();
+    const cleanTitle = (title || '').trim();
+    if (!cleanUri || !cleanTitle || seenUris.has(cleanUri)) return;
+    seenUris.add(cleanUri);
+    collected.push({ title: cleanTitle, uri: cleanUri, snippet: snippet.trim() });
+  };
+
+  await Promise.all(
+    cleanQueries.flatMap((q) => [
+      // Bing web search RSS
+      (async () => {
+        try {
+          const url = `https://www.bing.com/search?q=${encodeURIComponent(q)}&format=rss&cc=ZM&setlang=en`;
+          const res = await fetch(url, {
+            headers: {
+              'User-Agent': 'Mozilla/5.0 (compatible; ZoinRadioResearch/1.0)',
+              'Accept-Language': 'en-ZM,en;q=0.9',
+            },
+            signal: AbortSignal.timeout(6000),
+          });
+          if (!res.ok) return;
+          const xml = await res.text();
+          for (const item of extractXmlItems(xml, 5)) {
+            pushResult(item.title, item.uri, item.snippet);
+          }
+        } catch {
+          // ignore network timeout on secondary source
+        }
+      })(),
+      // Google News Zambia RSS
+      (async () => {
+        try {
+          const url = `https://news.google.com/rss/search?q=${encodeURIComponent(q)}&hl=en-ZM&gl=ZM&ceid=ZM:en`;
+          const res = await fetch(url, {
+            headers: { 'User-Agent': 'Mozilla/5.0 (compatible; ZoinRadioResearch/1.0)' },
+            signal: AbortSignal.timeout(6000),
+          });
+          if (!res.ok) return;
+          const xml = await res.text();
+          for (const item of extractXmlItems(xml, 4)) {
+            pushResult(item.title, item.uri, item.snippet);
+          }
+        } catch {
+          // ignore
+        }
+      })(),
+      // Wikipedia API summary matches
+      (async () => {
+        try {
+          const url = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
+            q
+          )}&srlimit=3&format=json`;
+          const res = await fetch(url, {
+            headers: { 'User-Agent': 'ZoinRadioResearch/1.0 (https://zoin.zm)' },
+            signal: AbortSignal.timeout(5000),
+          });
+          if (!res.ok) return;
+          const data = (await res.json()) as {
+            query?: { search?: Array<{ title: string; snippet: string }> };
+          };
+          for (const hit of data.query?.search || []) {
+            const wikiUrl = `https://en.wikipedia.org/wiki/${encodeURIComponent(hit.title.replace(/\s+/g, '_'))}`;
+            pushResult(hit.title, wikiUrl, decodeHtmlXmlEntities(hit.snippet || ''));
+          }
+        } catch {
+          // ignore
+        }
+      })(),
+    ])
+  );
+
+  const factsText = collected
+    .slice(0, 8)
+    .map((c, idx) => `[${idx + 1}] ${c.title}: ${c.snippet || c.uri} (${c.uri})`)
+    .join('\n');
+
+  return {
+    factsText,
+    sources: collected.slice(0, 6).map((c) => ({ title: c.title, uri: c.uri })),
+  };
+}
+
+export async function generateRadioAdvertWithGemini(params: {
+  topic?: string;
+  brandName?: string;
+  claimCode?: string;
+  imageUrls?: string[];
+  targetGenres?: string[];
+}): Promise<GeneratedAdvertDraft> {
+  const ai = getAiClient();
+
+  const uploadedUrls = Array.from(
+    new Set((params.imageUrls || []).map((u) => (u || '').trim()).filter(Boolean))
+  ).slice(0, 8);
+  const loadedParts = await Promise.all(uploadedUrls.slice(0, 6).map((u) => loadImageAsInlineDataPart(u)));
+  const imageParts = loadedParts.filter((p): p is { inlineData: { mimeType: string; data: string } } => Boolean(p));
+
+  const genreHint =
+    params.targetGenres && params.targetGenres.length > 0
+      ? `Target listener music genres preferred by admin: ${params.targetGenres.join(', ')}.`
+      : '';
+
+  // Step 1: Visually inspect uploaded brand images to detect exact brand, product, packaging, and web search queries
+  let detectedBrand = (params.brandName || '').trim();
+  let detectedProduct = (params.topic || '').trim();
+  let visualSummary = '';
+  let extractedQueries: string[] = [];
+
+  if (imageParts.length > 0) {
+    const visionResp = await generateContentWithModelFallback(ai, (model) => ({
+      model,
+      contents: {
+        parts: [
+          ...imageParts,
+          {
+            text: `You are analyzing ${imageParts.length} brand/product photo(s) uploaded by a Zoin Radio admin in Zambia.
+${params.brandName ? `Brand hint from admin: "${params.brandName}".` : ''}
+${params.topic ? `Campaign note from admin: "${params.topic}".` : ''}
+${genreHint}
+
+Inspect every visible logo, text label, packaging, item, color scheme, setting, and lifestyle audience in the image(s). Return strict JSON with:
+- detectedBrand: best brand or company name seen (or inferred cleanly if unbranded product)
+- detectedProduct: specific product/service/offer visible in the photos
+- visualSummary: 2 crisp sentences describing what is literally shown in the images and its target lifestyle vibe
+- searchQueries: 2 targeted Google/Bing web search queries (include "Zambia" when relevant) to look up verified product specs, brand benefits, pricing/offers, or campaign hooks matching these photos
+- suggestedGenres: 1 to 3 matching music genres chosen ONLY from [${CANONICAL_MUSIC_GENRES.join(', ')}]`,
+          },
+        ],
+      },
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            detectedBrand: { type: Type.STRING },
+            detectedProduct: { type: Type.STRING },
+            visualSummary: { type: Type.STRING },
+            searchQueries: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
+            },
+            suggestedGenres: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
+            },
+          },
+          required: ['detectedBrand', 'detectedProduct', 'visualSummary', 'searchQueries', 'suggestedGenres'],
+        },
+      },
+    }));
+
+    try {
+      const visionJson = JSON.parse((visionResp.text || '{}').trim()) as {
+        detectedBrand?: string;
+        detectedProduct?: string;
+        visualSummary?: string;
+        searchQueries?: string[];
+      };
+      if (!detectedBrand && visionJson.detectedBrand?.trim()) detectedBrand = visionJson.detectedBrand.trim();
+      if (!detectedProduct && visionJson.detectedProduct?.trim()) detectedProduct = visionJson.detectedProduct.trim();
+      if (visionJson.visualSummary?.trim()) visualSummary = visionJson.visualSummary.trim();
+      if (Array.isArray(visionJson.searchQueries)) {
+        extractedQueries = visionJson.searchQueries.map((q) => q.trim()).filter(Boolean).slice(0, 3);
+      }
+    } catch {
+      visualSummary = (visionResp.text || '').trim().slice(0, 400);
+    }
+  }
+
+  const primarySearchQuery = cleanAdvertSearchQuery(
+    [detectedBrand, detectedProduct].filter(Boolean).join(' ').trim() ||
+      params.topic?.trim() ||
+      params.brandName?.trim() ||
+      'Zambian retail brand promotion'
+  );
+  const allSearchQueries = Array.from(
+    new Set([
+      ...extractedQueries.map((q) => cleanAdvertSearchQuery(q, primarySearchQuery)),
+      primarySearchQuery,
+    ])
+  ).slice(0, 3);
+
+  // Step 2: Search online — run Gemini Google Search grounding AND live HTTP web search (Bing/Google News/Wikipedia)
+  const sourceUrls: Array<{ title: string; uri: string }> = [];
+  const seenUris = new Set<string>();
+  const addSource = (title: string, uri: string) => {
+    const clean = (uri || '').trim();
+    if (!clean || seenUris.has(clean)) return;
+    seenUris.add(clean);
+    sourceUrls.push({ title: (title || clean).trim(), uri: clean });
+  };
+
+  let geminiGroundedFacts = '';
+  const searchPrompt =
+    imageParts.length > 0
+      ? `Research online via Google Search about "${allSearchQueries[0]}" matching these brand visuals: ${visualSummary || primarySearchQuery}. Summarize real product benefits, brand positioning, pricing/value highlights in Zambia, and campaign slogans that suit the visual vibe.`
+      : `Research online via Google Search current products, promotions, retail highlights, and brand positioning in Zambia for: "${primarySearchQuery}". Summarize key verifiable selling points and consumer appeal.`;
+
+  const runGeminiGrounding =
+    googleSearchCooldownUntil <= Date.now()
+      ? generateContentWithModelFallback(
+          ai,
+          (model) => ({
+            model,
+            contents: imageParts.length > 0 ? { parts: [...imageParts.slice(0, 3), { text: searchPrompt }] } : searchPrompt,
+            config: {
+              tools: [{ googleSearch: {} }],
+            },
+          }),
+          ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'],
+          { timeoutMs: 5000 }
+        ).catch(() => {
+          googleSearchCooldownUntil = Date.now() + 3 * 60_000;
+          return null;
+        })
+      : Promise.resolve(null);
+
+  const [geminiSearchOutcome, liveWebOutcome] = await Promise.all([
+    runGeminiGrounding,
+    searchLiveWebSources(allSearchQueries),
+  ]);
+
+  if (geminiSearchOutcome) {
+    geminiGroundedFacts = (geminiSearchOutcome.text || '').trim();
+    const chunks = geminiSearchOutcome.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+    for (const c of chunks) {
+      const uri = (c as { web?: { uri?: string; title?: string } })?.web?.uri;
+      const title = (c as { web?: { uri?: string; title?: string } })?.web?.title;
+      if (uri) addSource(title || uri, uri);
+    }
+  }
+
+  for (const s of liveWebOutcome.sources) {
+    addSource(s.title, s.uri);
+  }
+
+  const combinedResearchParts = [
+    visualSummary ? `Visual Image Analysis:\n${visualSummary}` : '',
+    geminiGroundedFacts ? `Online Search Grounding Summary:\n${geminiGroundedFacts}` : '',
+    liveWebOutcome.factsText ? `Live Web Search Results:\n${liveWebOutcome.factsText}` : '',
+  ].filter(Boolean);
+
+  const researchSummary =
+    combinedResearchParts.join('\n\n') || `Brand promotion for ${primarySearchQuery} in Zambia.`;
+
+  // Step 3: Structure crisp advert copy, brand image fit, and music-correlation metadata
+  const structuredPrompt = `Based on the uploaded brand images and live online research below for Zoin Radio in Zambia:
 ${researchSummary}
 
-Requested topic: ${params.topic}
-${params.brandName ? `Brand override: ${params.brandName}` : ''}
+${params.topic ? `Requested topic/brief: ${params.topic}` : ''}
+${params.brandName ? `Brand override: ${params.brandName}` : detectedBrand ? `Detected brand: ${detectedBrand}` : ''}
 ${params.claimCode ? `Promo code override: ${params.claimCode}` : ''}
+${genreHint}
+Allowed Zoin Radio Music Genres: ${CANONICAL_MUSIC_GENRES.join(', ')}
 
-Produce JSON for a mobile radio player visual advert slide:
+Produce JSON for an interactive radio player brand advert that correlates naturally with playing music:
 - brandName: clean brand name
-- title: punchy 3-7 word advert headline
-- body: concise 1-2 sentence promo copy mentioning why shoppers love it
+- title: punchy 3-7 word advert headline tailored directly to the uploaded brand images and online content
+- body: concise 1-2 sentence promo copy mentioning real benefits found online and matching what is shown in the images
 - suggestedCode: crisp uppercase promo code 6-10 alphanumeric characters (use override if given)
-- imagePrompt: rich visual commercial photography/poster prompt in warm dark-obsidian & amber-emerald lighting, NO text or words rendered inside the image`,
+- matchedGenres: array of 1 to 3 genres chosen ONLY from [${CANONICAL_MUSIC_GENRES.join(', ')}] that best match the energy and audience of this brand when music plays
+- musicCorrelationNote: 1 crisp sentence explaining how this advert correlates with the selected music genres while playing on air
+- voiceoverScript: crisp 20-35 word Zambian radio host commercial read linking the brand visuals with the music vibe
+- imageFitSummary: 1 short sentence describing how the advert copy & online facts suit the uploaded brand images
+- imagePrompt: rich visual commercial photography/poster prompt in warm dark-obsidian & amber-emerald lighting, NO text or words rendered inside the image`;
+
+  const copyResp = await generateContentWithModelFallback(ai, (model) => ({
+    model,
+    contents:
+      imageParts.length > 0
+        ? { parts: [...imageParts.slice(0, 4), { text: structuredPrompt }] }
+        : structuredPrompt,
     config: {
       responseMimeType: 'application/json',
       responseSchema: {
@@ -1637,65 +2416,477 @@ Produce JSON for a mobile radio player visual advert slide:
           title: { type: Type.STRING },
           body: { type: Type.STRING },
           suggestedCode: { type: Type.STRING },
+          matchedGenres: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+          },
+          musicCorrelationNote: { type: Type.STRING },
+          voiceoverScript: { type: Type.STRING },
+          imageFitSummary: { type: Type.STRING },
           imagePrompt: { type: Type.STRING },
         },
-        required: ['brandName', 'title', 'body', 'suggestedCode', 'imagePrompt'],
+        required: ['brandName', 'title', 'body', 'suggestedCode', 'matchedGenres', 'musicCorrelationNote', 'imagePrompt'],
       },
     },
-  });
+  }));
 
   const structured = JSON.parse((copyResp.text || '{}').trim()) as {
     brandName?: string;
     title?: string;
     body?: string;
     suggestedCode?: string;
+    matchedGenres?: string[];
+    musicCorrelationNote?: string;
+    voiceoverScript?: string;
+    imageFitSummary?: string;
     imagePrompt?: string;
   };
 
-  // Step 3: Generate bespoke commercial advert artwork with Gemini image model
+  const normalizedGenres = Array.from(
+    new Set(
+      (structured.matchedGenres && structured.matchedGenres.length > 0
+        ? structured.matchedGenres
+        : params.targetGenres && params.targetGenres.length > 0
+        ? params.targetGenres
+        : ['Zed Afro-Pop', 'Zed Beats']
+      ).map((g) => normalizeCanonicalGenre(g))
+    )
+  ).slice(0, 4);
+
   const imagePrompt = `${
-    structured.imagePrompt || `Commercial advertising product poster for ${params.topic}`
+    structured.imagePrompt || `Commercial advertising product poster for ${params.topic || detectedBrand || 'Zambian brand'}`
   }. Vertical portrait composition, moody luxury studio lighting with warm amber and emerald rim accents, ultra-clean commercial photography aesthetic, zero embedded text.`;
 
-  const imgResp = await ai.models.generateContent({
-    model: 'gemini-3.1-flash-lite-image',
-    contents: {
-      parts: [{ text: imagePrompt }],
-    },
-    config: {
-      imageConfig: {
-        aspectRatio: '3:4',
+  // Step 4: Preserve admin's uploaded brand images if provided; generate AI poster only when none were uploaded
+  let primaryImageUrl = uploadedUrls[0] || '';
+  let galleryImageUrls = [...uploadedUrls];
+
+  if (!primaryImageUrl) {
+    const imgResp = await ai.models.generateContent({
+      model: 'gemini-3.1-flash-lite-image',
+      contents: {
+        parts: [{ text: imagePrompt }],
       },
-    },
+      config: {
+        imageConfig: {
+          aspectRatio: '3:4',
+        },
+      },
+    });
+
+    let savedImageUrl: string | null = null;
+    for (const part of imgResp.candidates?.[0]?.content?.parts || []) {
+      if (part.inlineData?.data) {
+        const mime = part.inlineData.mimeType || 'image/png';
+        const ext = mime.includes('jpeg') || mime.includes('jpg') ? 'jpg' : 'png';
+        const dir = path.resolve(process.env.ZOIN_UPLOADS_DIR?.trim() || path.join(process.cwd(), 'public', 'uploads'), 'adverts');
+        fs.mkdirSync(dir, { recursive: true });
+        const filename = `advert_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.${ext}`;
+        fs.writeFileSync(path.join(dir, filename), Buffer.from(part.inlineData.data, 'base64'));
+        savedImageUrl = `/uploads/adverts/${filename}`;
+        break;
+      }
+    }
+
+    if (!savedImageUrl) {
+      throw new Error('Gemini image model did not return an advert image');
+    }
+    primaryImageUrl = savedImageUrl;
+    galleryImageUrls = [savedImageUrl];
+  }
+
+  const finalBrand = (params.brandName || structured.brandName || detectedBrand || 'Zoin Partner').trim();
+  return {
+    brandName: finalBrand,
+    title: (structured.title || params.topic || `${finalBrand} Radio Feature`).trim(),
+    body: (structured.body || visualSummary || researchSummary.slice(0, 160)).trim(),
+    suggestedCode: (params.claimCode || structured.suggestedCode || 'ZOINAD26').replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 12),
+    imageUrl: primaryImageUrl,
+    galleryImageUrls,
+    matchedGenres: normalizedGenres,
+    musicCorrelationNote:
+      (structured.musicCorrelationNote || `Correlates with ${normalizedGenres.join(' & ')} sessions live on Zoin Radio.`).trim(),
+    voiceoverScript: structured.voiceoverScript?.trim(),
+    imageFitSummary: structured.imageFitSummary?.trim() || visualSummary || undefined,
+    imagePrompt,
+    sourceUrls: sourceUrls.slice(0, 6),
+  };
+}
+
+export async function generateRadioAdvertsForImagesWithGemini(params: {
+  topic?: string;
+  brandName?: string;
+  claimCode?: string;
+  imageUrls?: string[];
+  targetGenres?: string[];
+}): Promise<GeneratedAdvertDraft[]> {
+  const uploadedUrls = Array.from(
+    new Set((params.imageUrls || []).map((u) => (u || '').trim()).filter(Boolean))
+  ).slice(0, 8);
+
+  if (uploadedUrls.length <= 1) {
+    const single = await generateRadioAdvertWithGemini({
+      ...params,
+      imageUrls: uploadedUrls,
+    });
+    return [single];
+  }
+
+  const ai = getAiClient();
+  const loadedPairs = await Promise.all(
+    uploadedUrls.map(async (url, idx) => ({
+      imageNumber: idx + 1,
+      url,
+      part: await loadImageAsInlineDataPart(url),
+    }))
+  );
+  const validPairs = loadedPairs.filter(
+    (entry): entry is { imageNumber: number; url: string; part: { inlineData: { mimeType: string; data: string } } } =>
+      Boolean(entry.part)
+  );
+
+  if (validPairs.length === 0) {
+    throw new Error('Could not read uploaded image files for AI analysis');
+  }
+
+  const genreHint =
+    params.targetGenres && params.targetGenres.length > 0
+      ? `Preferred listener genres: ${params.targetGenres.join(', ')}.`
+      : '';
+
+  // Step 1: Analyze EVERY uploaded image individually in one multimodal call
+  const visionParts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+  for (const entry of validPairs) {
+    visionParts.push({ text: `Image #${entry.imageNumber}:` });
+    visionParts.push(entry.part);
+  }
+  visionParts.push({
+    text: `You are inspecting ${validPairs.length} separate uploaded brand/product images (numbered 1 to ${validPairs.length}) for Zoin Radio in Zambia.
+${params.brandName ? `Brand hint: "${params.brandName}".` : ''}
+${params.topic ? `Campaign context: "${params.topic}".` : ''}
+${genreHint}
+
+You MUST return one item in "items" for EVERY image numbered 1 through ${validPairs.length} (exact count = ${validPairs.length}). Do NOT merge multiple images into one entry.
+For each imageNumber:
+- detectedBrand: brand or company name visible/associated with that specific image
+- detectedProduct: specific item, flavor, offer, or lifestyle scene shown in that specific image
+- visualSummary: 1-2 crisp sentences describing that specific image
+- searchQuery: 1 targeted web search query (include "Zambia" when relevant) to research real product benefits/pricing/details matching THAT image
+- suggestedGenres: 1 to 3 matching music genres chosen ONLY from [${CANONICAL_MUSIC_GENRES.join(', ')}]`,
   });
 
-  let savedImageUrl: string | null = null;
-  for (const part of imgResp.candidates?.[0]?.content?.parts || []) {
-    if (part.inlineData?.data) {
-      const mime = part.inlineData.mimeType || 'image/png';
-      const ext = mime.includes('jpeg') || mime.includes('jpg') ? 'jpg' : 'png';
-      const dir = path.resolve(process.cwd(), 'public', 'uploads', 'adverts');
-      fs.mkdirSync(dir, { recursive: true });
-      const filename = `advert_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.${ext}`;
-      fs.writeFileSync(path.join(dir, filename), Buffer.from(part.inlineData.data, 'base64'));
-      savedImageUrl = `/uploads/adverts/${filename}`;
-      break;
+  const batchVisionResp = await generateContentWithModelFallback(ai, (model) => ({
+    model,
+    contents: { parts: visionParts },
+    config: {
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          items: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                imageNumber: { type: Type.INTEGER },
+                detectedBrand: { type: Type.STRING },
+                detectedProduct: { type: Type.STRING },
+                visualSummary: { type: Type.STRING },
+                searchQuery: { type: Type.STRING },
+                suggestedGenres: { type: Type.ARRAY, items: { type: Type.STRING } },
+              },
+              required: ['imageNumber', 'detectedBrand', 'detectedProduct', 'visualSummary', 'searchQuery'],
+            },
+          },
+        },
+        required: ['items'],
+      },
+    },
+  }));
+
+  type VisionItem = {
+    imageNumber: number;
+    detectedBrand: string;
+    detectedProduct: string;
+    visualSummary: string;
+    searchQuery: string;
+    suggestedGenres?: string[];
+  };
+  let visionItems: VisionItem[] = [];
+  try {
+    const parsed = JSON.parse((batchVisionResp.text || '{}').trim()) as { items?: VisionItem[] };
+    if (Array.isArray(parsed.items)) visionItems = parsed.items;
+  } catch {
+    visionItems = [];
+  }
+
+  const visionByNum = new Map<number, VisionItem>();
+  visionItems.forEach((it, idx) => {
+    const num = Number(it.imageNumber || idx + 1);
+    if (!visionByNum.has(num)) visionByNum.set(num, it);
+  });
+
+  // Step 2: Run live web search in parallel for every distinct image query
+  const perImageQueryMap = new Map<number, string>();
+  for (const entry of validPairs) {
+    const vi = visionByNum.get(entry.imageNumber);
+    const raw = (vi?.searchQuery || `${vi?.detectedBrand || params.brandName || ''} ${vi?.detectedProduct || params.topic || ''}`).trim();
+    perImageQueryMap.set(entry.imageNumber, cleanAdvertSearchQuery(raw, params.topic || params.brandName || 'Zambian retail brand promotion'));
+  }
+
+  const uniqueQueries = Array.from(new Set(perImageQueryMap.values())).slice(0, 8);
+
+  const webCache = new Map<string, { factsText: string; sources: Array<{ title: string; uri: string }> }>();
+  const runBatchGrounding =
+    googleSearchCooldownUntil <= Date.now()
+      ? generateContentWithModelFallback(
+          ai,
+          (model) => ({
+            model,
+            contents: `Search online via Google Search for current Zambian product details, benefits, and promotional angles for: ${uniqueQueries.join(' | ')}`,
+            config: { tools: [{ googleSearch: {} }] },
+          }),
+          ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'],
+          { timeoutMs: 5000 }
+        )
+          .then((resp) => {
+            const chunks = resp.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+            const gSources: Array<{ title: string; uri: string }> = [];
+            for (const c of chunks) {
+              const uri = (c as { web?: { uri?: string; title?: string } })?.web?.uri;
+              const title = (c as { web?: { uri?: string; title?: string } })?.web?.title;
+              if (uri) gSources.push({ title: title || uri, uri });
+            }
+            if (resp.text || gSources.length > 0) {
+              webCache.set('__gemini_grounding__', {
+                factsText: (resp.text || '').trim().slice(0, 900),
+                sources: gSources,
+              });
+            }
+          })
+          .catch(() => {
+            googleSearchCooldownUntil = Date.now() + 3 * 60_000;
+            return null;
+          })
+      : Promise.resolve(null);
+
+  const queryFallbackMap = new Map<string, string>();
+  for (const entry of validPairs) {
+    const vi = visionByNum.get(entry.imageNumber);
+    const qNorm = perImageQueryMap.get(entry.imageNumber);
+    const productFallback = (vi?.detectedProduct || params.topic || '').trim();
+    if (qNorm && productFallback && !queryFallbackMap.has(qNorm)) {
+      queryFallbackMap.set(qNorm, cleanAdvertSearchQuery(productFallback, 'Zambian retail brand'));
     }
   }
 
-  if (!savedImageUrl) {
-    throw new Error('Gemini image model did not return an advert image');
+  await Promise.all([
+    ...uniqueQueries.map(async (q) => {
+      let res = await searchLiveWebSources([q]);
+      if (res.sources.length === 0) {
+        const productQ = queryFallbackMap.get(q);
+        const simplified = q
+          .split(/\s+/)
+          .filter((w) => w.length > 2)
+          .slice(-3)
+          .join(' ');
+        const altQueries = [productQ, simplified ? cleanAdvertSearchQuery(simplified) : ''].filter(
+          (x): x is string => Boolean(x && x !== q)
+        );
+        if (altQueries.length > 0) {
+          res = await searchLiveWebSources(altQueries);
+        }
+      }
+      webCache.set(q, res);
+    }),
+    runBatchGrounding,
+  ]);
+
+  // Step 3: Craft ONE distinct advert post + caption for EVERY uploaded image
+  const groundingExtra = webCache.get('__gemini_grounding__');
+  const perImageBriefs = validPairs
+    .map((entry) => {
+      const vi = visionByNum.get(entry.imageNumber);
+      const qNorm = perImageQueryMap.get(entry.imageNumber) || 'Zambian retail brand product Zambia';
+      const webRes = webCache.get(qNorm);
+      return `=== Image #${entry.imageNumber} ===
+Detected Brand: ${vi?.detectedBrand || params.brandName || 'Zoin Partner'}
+Detected Product: ${vi?.detectedProduct || params.topic || 'Featured Item'}
+Visual Notes: ${vi?.visualSummary || 'Brand product shot'}
+Online Research: ${webRes?.factsText || groundingExtra?.factsText || qNorm}`;
+    })
+    .join('\n\n');
+
+  const copyParts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+  for (const entry of validPairs) {
+    copyParts.push({ text: `Image #${entry.imageNumber}:` });
+    copyParts.push(entry.part);
+  }
+  copyParts.push({
+    text: `Create ${validPairs.length} SEPARATE, tailored Zoin Radio advert posts — strictly ONE advert object per uploaded image (imageNumber 1 through ${validPairs.length}) so every single image gets its own unique headline, caption, claim code, and music genre match.
+
+${params.brandName ? `Brand override: ${params.brandName}` : ''}
+${params.topic ? `Campaign note: ${params.topic}` : ''}
+${params.claimCode ? `Base claim code override (make unique per image like CODE1, CODE2): ${params.claimCode}` : ''}
+${genreHint}
+Allowed Zoin Radio Music Genres: ${CANONICAL_MUSIC_GENRES.join(', ')}
+
+Per-image visual & online research briefs:
+${perImageBriefs}
+
+Return strict JSON { adverts: [...] } with EXACTLY ${validPairs.length} items (imageNumber 1..${validPairs.length}). Each item must have:
+- imageNumber: matching 1..${validPairs.length}
+- brandName: brand name for that image (never use "Zoin Radio" unless a Zoin logo is actually pictured; use visible brand or clean descriptive product brand)
+- title: unique punchy 3-7 word headline specifically for that image
+- body: unique 1-2 sentence promo caption specifically describing that image & its online selling points
+- suggestedCode: unique uppercase promo code 6-10 alphanumeric chars for that post
+- matchedGenres: 1 to 3 genres chosen ONLY from [${CANONICAL_MUSIC_GENRES.join(', ')}] matching that image's energy
+- musicCorrelationNote: 1 crisp sentence explaining why this advert pairs with those genres when music plays
+- voiceoverScript: crisp 20-35 word Zambian radio host read tailored to this specific image
+- imageFitSummary: 1 short sentence linking this caption to what is pictured in Image #imageNumber
+- imagePrompt: concise commercial aesthetic description`,
+  });
+
+  const batchCopyResp = await generateContentWithModelFallback(ai, (model) => ({
+    model,
+    contents: { parts: copyParts },
+    config: {
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          adverts: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                imageNumber: { type: Type.INTEGER },
+                brandName: { type: Type.STRING },
+                title: { type: Type.STRING },
+                body: { type: Type.STRING },
+                suggestedCode: { type: Type.STRING },
+                matchedGenres: { type: Type.ARRAY, items: { type: Type.STRING } },
+                musicCorrelationNote: { type: Type.STRING },
+                voiceoverScript: { type: Type.STRING },
+                imageFitSummary: { type: Type.STRING },
+                imagePrompt: { type: Type.STRING },
+              },
+              required: ['imageNumber', 'brandName', 'title', 'body', 'suggestedCode', 'matchedGenres', 'musicCorrelationNote'],
+            },
+          },
+        },
+        required: ['adverts'],
+      },
+    },
+  }));
+
+  type BatchAdvertOut = {
+    imageNumber?: number;
+    brandName?: string;
+    title?: string;
+    body?: string;
+    suggestedCode?: string;
+    matchedGenres?: string[];
+    musicCorrelationNote?: string;
+    voiceoverScript?: string;
+    imageFitSummary?: string;
+    imagePrompt?: string;
+  };
+  let parsedAdverts: BatchAdvertOut[] = [];
+  try {
+    const parsed = JSON.parse((batchCopyResp.text || '{}').trim()) as { adverts?: BatchAdvertOut[] };
+    if (Array.isArray(parsed.adverts)) parsedAdverts = parsed.adverts;
+  } catch {
+    parsedAdverts = [];
   }
 
-  return {
-    brandName: (params.brandName || structured.brandName || 'Zoin Partner').trim(),
-    title: (structured.title || params.topic).trim(),
-    body: (structured.body || researchSummary.slice(0, 160)).trim(),
-    suggestedCode: (params.claimCode || structured.suggestedCode || 'ZOINAD26').replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 12),
-    imageUrl: savedImageUrl,
-    imagePrompt,
-    sourceUrls: sourceUrls.slice(0, 4),
-  };
+  const advertByNum = new Map<number, BatchAdvertOut>();
+  parsedAdverts.forEach((ad, idx) => {
+    const num = Number(ad.imageNumber || idx + 1);
+    if (!advertByNum.has(num)) advertByNum.set(num, ad);
+  });
+
+  const drafts: GeneratedAdvertDraft[] = [];
+  const usedCodes = new Set<string>();
+
+  for (let i = 0; i < validPairs.length; i += 1) {
+    const entry = validPairs[i];
+    const vi = visionByNum.get(entry.imageNumber);
+    const ad = advertByNum.get(entry.imageNumber);
+
+    if (!ad || !ad.title?.trim() || !ad.body?.trim()) {
+      // Targeted individual fill if the model omitted any imageNumber in batch output
+      const singleFill = await generateRadioAdvertWithGemini({
+        topic: vi?.detectedProduct || params.topic,
+        brandName: vi?.detectedBrand || params.brandName,
+        claimCode: params.claimCode ? `${params.claimCode}${entry.imageNumber}` : undefined,
+        imageUrls: [entry.url],
+        targetGenres: params.targetGenres,
+      });
+      drafts.push(singleFill);
+      if (singleFill.suggestedCode) usedCodes.add(singleFill.suggestedCode);
+      continue;
+    }
+
+    const qNorm = perImageQueryMap.get(entry.imageNumber) || 'Zambian retail brand product Zambia';
+    const webRes = webCache.get(qNorm);
+    const mergedSources: Array<{ title: string; uri: string }> = [];
+    const seenUri = new Set<string>();
+    for (const s of [...(webRes?.sources || []), ...(groundingExtra?.sources || [])]) {
+      if (s.uri && !seenUri.has(s.uri)) {
+        seenUri.add(s.uri);
+        mergedSources.push(s);
+      }
+    }
+
+    const normalizedGenres = Array.from(
+      new Set(
+        (ad.matchedGenres && ad.matchedGenres.length > 0
+          ? ad.matchedGenres
+          : vi?.suggestedGenres && vi.suggestedGenres.length > 0
+          ? vi.suggestedGenres
+          : params.targetGenres && params.targetGenres.length > 0
+          ? params.targetGenres
+          : ['Zed Afro-Pop', 'Zed Beats']
+        ).map((g) => normalizeCanonicalGenre(g))
+      )
+    ).slice(0, 4);
+
+    const finalBrand = (params.brandName || ad.brandName || vi?.detectedBrand || 'Zoin Partner').trim();
+    let code = (
+      params.claimCode
+        ? `${params.claimCode}${entry.imageNumber}`
+        : ad.suggestedCode || `ZOIN${entry.imageNumber}AD`
+    )
+      .replace(/[^a-zA-Z0-9]/g, '')
+      .toUpperCase()
+      .slice(0, 12);
+    if (usedCodes.has(code)) {
+      code = `${code.slice(0, 9)}${entry.imageNumber}`;
+    }
+    usedCodes.add(code);
+
+    drafts.push({
+      brandName: finalBrand,
+      title: ad.title.trim(),
+      body: ad.body.trim(),
+      suggestedCode: code,
+      imageUrl: entry.url,
+      galleryImageUrls: [entry.url],
+      matchedGenres: normalizedGenres,
+      musicCorrelationNote: (
+        ad.musicCorrelationNote || `Correlates with ${normalizedGenres.join(' & ')} sessions live on Zoin Radio.`
+      ).trim(),
+      voiceoverScript: ad.voiceoverScript?.trim(),
+      imageFitSummary: ad.imageFitSummary?.trim() || vi?.visualSummary || undefined,
+      imagePrompt:
+        ad.imagePrompt?.trim() ||
+        `Commercial feature for ${finalBrand} — ${vi?.detectedProduct || ad.title}`,
+      sourceUrls: mergedSources.slice(0, 6),
+    });
+  }
+
+  return drafts;
 }
 
 const adminTools: FunctionDeclaration[] = [
@@ -1865,8 +3056,12 @@ Always inspect tracks with list_tracks_and_covers if you need IDs or titles, exe
             : ((db.prepare(`SELECT id FROM campaigns WHERE status = 'active' ORDER BY id ASC LIMIT 1`).get() as { id: number } | undefined)?.id ?? null);
           const rewardAmt = Math.max(1, Number(args.juzzupReward || 1));
           const ins = db.prepare(`
-            INSERT INTO radio_adverts (campaign_id, brand_name, title, body, image_url, claim_code, juzzup_reward, source_urls_json, ai_prompt, is_active, created_by)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+            INSERT INTO radio_adverts (
+              campaign_id, brand_name, title, body, image_url, claim_code, juzzup_reward,
+              source_urls_json, gallery_images_json, matched_genres_json, music_correlation_note,
+              ai_prompt, is_active, created_by
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
           `).run(
             targetCampaignId,
             draft.brandName,
@@ -1876,6 +3071,9 @@ Always inspect tracks with list_tracks_and_covers if you need IDs or titles, exe
             draft.suggestedCode,
             rewardAmt,
             JSON.stringify(draft.sourceUrls),
+            JSON.stringify(draft.galleryImageUrls || [draft.imageUrl]),
+            JSON.stringify(draft.matchedGenres || []),
+            draft.musicCorrelationNote || null,
             draft.imagePrompt,
             adminId
           );
@@ -1886,6 +3084,7 @@ Always inspect tracks with list_tracks_and_covers if you need IDs or titles, exe
             title: draft.title,
             claimCode: draft.suggestedCode,
             imageUrl: draft.imageUrl,
+            matchedGenres: draft.matchedGenres,
             sources: draft.sourceUrls,
           };
         } else if (fc.name === 'list_tracks_and_covers') {

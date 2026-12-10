@@ -8,7 +8,27 @@ import zlib from 'node:zlib';
 import { WebSocketServer, WebSocket } from 'ws';
 import { Modality, LiveServerMessage } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
-import { createDatabase, checkpointDb, hashPassword, verifyPassword, UserRole } from './server/db.ts';
+import {
+  createDatabase,
+  checkpointDb,
+  ensure24HourBroadcastSchedule,
+  get24HourScheduleRows,
+  getEffectiveCatHourOverride,
+  hashPassword,
+  verifyPassword,
+  UserRole,
+} from './server/db.ts';
+import {
+  BROADCAST_PACK_DATE_DEFAULT,
+  composeFullPodcastScriptsFromHourBlock,
+  DEFAULT_24H_BROADCAST_PACK,
+  findActiveScheduleBlockForChannel,
+  getLusakaCatParts,
+  HourlyBroadcastScriptBlock,
+  SixtyMinClockSegment,
+  STANDARD_60MIN_CLOCK_DEFAULT,
+  VERIFIED_DEC_2026_FACTS,
+} from './server/broadcastSchedulePack.ts';
 import {
   approveCampaign,
   awardJuzzup,
@@ -34,11 +54,14 @@ import {
   generateAiAdSpotWithGemini,
   generateChannelPodcastEpisodeWithGemini,
   generateChannelThemeCoverWithGemini,
+  generateInteractivePresenterReplyWithGemini,
   generateLiveInterviewTurnWithGemini,
   generateLivePresenterBreakWithGemini,
+  generateRadioAdvertsForImagesWithGemini,
   generateRadioAdvertWithGemini,
   generateRadioShowWithGemini,
   getLiveAiClient,
+  ListenerInteractionIntent,
   parseReceiptWithGemini,
   pickPresenterPersona,
   RADIO_PRESENTERS,
@@ -47,6 +70,7 @@ import {
   synthesizeNaturalPresenterVoice,
 } from './server/ai.ts';
 import {
+  extractEmbeddedAudioMetadata,
   mixVoiceWithMusicBedWav,
   optimizeAudioForStreaming,
   optimizeUnoptimizedTracks,
@@ -65,7 +89,34 @@ import {
   evaluateReceiptSecurity,
   ExistingReceiptRow,
 } from './server/receiptSecurity.ts';
-import { searchOnlineTrackMetadata, designateZambianGenre } from './server/musicMetadata.ts';
+import {
+  cleanTrackFilename,
+  designateZambianGenre,
+  EmbeddedMetaHint,
+  extractReadableTrackFallback,
+  isPlaceholderArtistName,
+  isPlaceholderTrackTitle,
+  isUuidOrHashString,
+  sanitizeEmbeddedMeta,
+  searchOnlineTrackMetadata,
+} from './server/musicMetadata.ts';
+import { createMusicScheduleRouter, resolveLiveMusicSchedule } from './server/musicSchedule.ts';
+import { normalizeCanonicalGenre } from './shared/musicGenres.ts';
+import {
+  deleteTracksInDb as deleteTracksCatalog,
+  findDuplicateTrack,
+  queryAdminTracks,
+  safeDeleteUnreferencedUpload as safeDeleteUploadCatalog,
+  scrubTrackIdsFromLiveQueuesInTx,
+} from './server/musicCatalog.ts';
+import {
+  creditLiveStreamJoinAndWatch,
+  LiveStreamStatus,
+  mapStreamRow,
+  normalizeStreamInput,
+  parseYouTubeLiveLink,
+  updateLiveStreamStatus,
+} from './server/liveStreams.ts';
 
 interface AuthUser {
   id: number;
@@ -122,7 +173,9 @@ app.use('/api', (req: Request, res: Response, next: NextFunction) => {
   next();
 });
 
-const uploadsDir = path.resolve(process.cwd(), 'public', 'uploads');
+const uploadsDir = path.resolve(
+  process.env.ZOIN_UPLOADS_DIR?.trim() || path.join(process.cwd(), 'public', 'uploads')
+);
 fs.mkdirSync(uploadsDir, { recursive: true });
 app.use(
   '/uploads',
@@ -140,6 +193,29 @@ app.use(
     },
   })
 );
+
+function saveGeneratedWavFile(base64Data: string, category: 'shows' | 'episodes', prefix: string): string {
+  const dir = path.join(uploadsDir, 'generated', category);
+  fs.mkdirSync(dir, { recursive: true });
+  const fileName = `${prefix}_${crypto.randomUUID()}.wav`;
+  const target = path.resolve(dir, fileName);
+  if (!target.startsWith(uploadsDir + path.sep)) {
+    throw new Error('Invalid audio output path');
+  }
+  fs.writeFileSync(target, Buffer.from(base64Data, 'base64'));
+  return `/uploads/generated/${category}/${fileName}`;
+}
+
+function readGeneratedAudioBase64(audioUrl: string | null | undefined, legacyBase64: string | null | undefined): string | null {
+  if (audioUrl && audioUrl.startsWith('/uploads/')) {
+    const rel = audioUrl.slice('/uploads/'.length);
+    const resolved = path.resolve(uploadsDir, rel);
+    if (resolved.startsWith(uploadsDir + path.sep) && fs.existsSync(resolved)) {
+      return fs.readFileSync(resolved).toString('base64');
+    }
+  }
+  return legacyBase64 || null;
+}
 
 const ALLOWED_IMAGE_MIME = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
 const ALLOWED_AUDIO_MIME = new Set([
@@ -166,11 +242,11 @@ const ALLOWED_AUDIO_MIME = new Set([
 const ALLOWED_AUDIO_EXT = new Set(['mp3', 'wav', 'm4a', 'mp4', 'ogg', 'opus', 'aac', 'flac', 'webm', '3gp']);
 const ALLOWED_IMAGE_EXT = new Set(['jpg', 'jpeg', 'png', 'webp']);
 
-function inferMediaExt(folder: 'music' | 'covers', mimeRaw: string, fileNameRaw?: string): string {
+function inferMediaExt(folder: 'music' | 'covers' | 'adverts', mimeRaw: string, fileNameRaw?: string): string {
   const mime = mimeRaw.split(';')[0].trim().toLowerCase();
   const rawExt = (fileNameRaw || '').split('.').pop()?.trim().toLowerCase().replace(/[^a-z0-9]/g, '') || '';
 
-  if (folder === 'covers') {
+  if (folder === 'covers' || folder === 'adverts') {
     if (ALLOWED_IMAGE_MIME.has(mime)) {
       const sub = mime.split('/')[1];
       return sub === 'jpeg' ? 'jpg' : sub;
@@ -178,7 +254,7 @@ function inferMediaExt(folder: 'music' | 'covers', mimeRaw: string, fileNameRaw?
     if (ALLOWED_IMAGE_EXT.has(rawExt)) {
       return rawExt === 'jpeg' ? 'jpg' : rawExt;
     }
-    throw new Error('Cover image must be JPEG, PNG, or WebP');
+    throw new Error(`${folder === 'adverts' ? 'Brand advert' : 'Cover'} image must be JPEG, PNG, or WebP`);
   }
 
   if (ALLOWED_AUDIO_MIME.has(mime)) {
@@ -197,12 +273,12 @@ function inferMediaExt(folder: 'music' | 'covers', mimeRaw: string, fileNameRaw?
   throw new Error(`Unsupported audio format (${mime || rawExt || 'unknown'}). Use MP3, WAV, M4A, OGG, AAC, or FLAC.`);
 }
 
-function writeUploadedBuffer(buf: Buffer, folder: 'music' | 'covers', mime: string, fileName?: string): string {
+function writeUploadedBuffer(buf: Buffer, folder: 'music' | 'covers' | 'adverts', mime: string, fileName?: string): string {
   if (!buf.length) {
     throw new Error('Uploaded file is empty');
   }
-  if (folder === 'covers' && buf.length > 8 * 1024 * 1024) {
-    throw new Error('Cover image exceeds 8MB limit');
+  if ((folder === 'covers' || folder === 'adverts') && buf.length > 8 * 1024 * 1024) {
+    throw new Error('Image exceeds 8MB limit');
   }
   if (folder === 'music' && buf.length > 28 * 1024 * 1024) {
     throw new Error('Audio track exceeds 28MB limit');
@@ -210,12 +286,13 @@ function writeUploadedBuffer(buf: Buffer, folder: 'music' | 'covers', mime: stri
   const ext = inferMediaExt(folder, mime, fileName);
   const targetDir = path.join(uploadsDir, folder);
   fs.mkdirSync(targetDir, { recursive: true });
-  const filename = `${folder === 'covers' ? 'cov' : 'trk'}_${crypto.randomUUID()}.${ext}`;
+  const prefix = folder === 'covers' ? 'cov' : folder === 'adverts' ? 'adv' : 'trk';
+  const filename = `${prefix}_${crypto.randomUUID()}.${ext}`;
   fs.writeFileSync(path.join(targetDir, filename), buf);
   return `/uploads/${folder}/${filename}`;
 }
 
-function saveBase64Media(dataUrl: string, folder: 'music' | 'covers'): string {
+function saveBase64Media(dataUrl: string, folder: 'music' | 'covers' | 'adverts'): string {
   const match = /^data:([^;,]*)(?:;[^,]*)*;base64,(.+)$/s.exec(dataUrl.trim());
   if (!match) {
     throw new Error(`Invalid base64 data URL for ${folder}`);
@@ -226,7 +303,7 @@ function saveBase64Media(dataUrl: string, folder: 'music' | 'covers'): string {
   return writeUploadedBuffer(buf, folder, mime);
 }
 
-function resolveMediaUrl(value: string | undefined | null, folder: 'music' | 'covers'): string | null {
+function resolveMediaUrl(value: string | undefined | null, folder: 'music' | 'covers' | 'adverts'): string | null {
   if (!value || !value.trim()) return null;
   const trimmed = value.trim();
   if (trimmed.startsWith('data:')) {
@@ -245,10 +322,31 @@ app.post(
   async (req: AuthRequest, res: Response) => {
     try {
       const folderHeader = String(req.headers['x-upload-folder'] || 'music').toLowerCase();
-      const folder: 'music' | 'covers' = folderHeader === 'covers' ? 'covers' : 'music';
+      const folder: 'music' | 'covers' | 'adverts' =
+        folderHeader === 'covers' ? 'covers' : folderHeader === 'adverts' ? 'adverts' : 'music';
       const fileName = decodeURIComponent(String(req.headers['x-file-name'] || ''));
       const mime = String(req.headers['x-mime-type'] || req.headers['content-type'] || 'application/octet-stream');
+      const allowDuplicate = String(req.headers['x-allow-duplicate'] || '').toLowerCase() === 'true';
       const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
+
+      let audioSha256: string | null = null;
+      if (folder === 'music' && buf.length > 0) {
+        audioSha256 = crypto.createHash('sha256').update(buf).digest('hex');
+        if (!allowDuplicate) {
+          const dup = findDuplicateTrack(db, { audioSha256 });
+          if (dup) {
+            res.status(409).json({
+              ok: false,
+              duplicate: true,
+              duplicateOf: dup,
+              audioSha256,
+              error: `Duplicate audio detected: already in catalog as "${dup.title}" by ${dup.artist_name}.`,
+            });
+            return;
+          }
+        }
+      }
+
       const url = writeUploadedBuffer(buf, folder, mime, fileName);
 
       if (folder === 'music') {
@@ -262,6 +360,8 @@ app.post(
           optimizedBytes: opt.optimizedBytes,
           lowDataBytes: opt.lowDataBytes,
           optimized: opt.optimized,
+          audioSha256,
+          embeddedMeta: sanitizeEmbeddedMeta(opt.embeddedMeta) || null,
         });
         return;
       }
@@ -562,17 +662,14 @@ app.post('/api/auth/register', (req, res) => {
 
     const { hash, salt } = hashPassword(password);
 
-    // If designated admin email already exists, seamlessly update password and promote to admin
-    if (cleanEmail && isAdminEmail) {
-      const existingAdmin = db.prepare('SELECT id FROM users WHERE lower(email) = ?').get(cleanEmail) as { id: number } | undefined;
-      if (existingAdmin) {
-        db.prepare(`
-          UPDATE users
-          SET display_name = ?, password_hash = ?, password_salt = ?, role = 'admin', phone_verified = 1
-          WHERE id = ?
-        `).run(displayName.trim(), hash, salt, existingAdmin.id);
-        const token = createSession(existingAdmin.id);
-        res.json({ token, user: getUserByToken(token) });
+    if (cleanEmail) {
+      const existingByEmail = db.prepare('SELECT id FROM users WHERE lower(email) = ?').get(cleanEmail) as { id: number } | undefined;
+      if (existingByEmail) {
+        res.status(409).json({
+          error: isAdminEmail
+            ? 'This admin email is already registered. Please switch to Sign in and enter your password.'
+            : 'An account with this email already exists.',
+        });
         return;
       }
     }
@@ -654,12 +751,22 @@ app.post('/api/auth/demo', (req, res) => {
 app.post('/api/auth/logout', requireAuth, (req: AuthRequest, res) => {
   if (req.sessionToken) {
     db.prepare('DELETE FROM sessions WHERE token = ?').run(req.sessionToken);
+    checkpointDb(db);
   }
   res.json({ ok: true });
 });
 
 app.get('/api/auth/me', requireAuth, (req: AuthRequest, res) => {
   res.json({ user: req.user });
+});
+
+app.get('/api/health', (_req, res) => {
+  const catCtx = getEffectiveCatContext();
+  res.json({
+    ok: true,
+    serverTimeIso: new Date().toISOString(),
+    catTimeStr: catCtx.clockSnapshot.catTimeStr,
+  });
 });
 
 app.patch('/api/auth/preferences', requireAuth, (req: AuthRequest, res) => {
@@ -883,9 +990,39 @@ app.get('/api/bootstrap', optionalAuth, (req: AuthRequest, res) => {
     };
   });
 
-  // Radio current show + archive + tracks + artists + playlists
-  const currentHourSlot = new Date().toISOString().slice(0, 13) + ':00';
-  const currentShow = db.prepare('SELECT * FROM radio_shows WHERE hour_slot = ?').get(currentHourSlot) as Record<string, unknown> | undefined;
+  // Radio current show + archive + tracks + artists + playlists (Lusaka CAT synchronized)
+  const catCtx = getEffectiveCatContext();
+  const currentHourSlot = catCtx.catParts.hourSlotKey;
+  let currentShow = db.prepare('SELECT * FROM radio_shows WHERE hour_slot = ?').get(currentHourSlot) as Record<string, unknown> | undefined;
+  if (!currentShow && catCtx.currentHourBlock?.channelSlug === 'zoin-music' && catCtx.currentHourBlock.isActive) {
+    const blk = catCtx.currentHourBlock;
+    const composed = composeFullPodcastScriptsFromHourBlock(blk);
+    const p1Persona = pickPresenterPersona(blk.hostOneName);
+    const defaultShowTracks = db
+      .prepare(`SELECT id FROM tracks WHERE COALESCE(status, 'approved') = 'approved' ORDER BY plays_count DESC, id ASC LIMIT 8`)
+      .all() as Array<{ id: number }>;
+    const bulletinsForSummary = db
+      .prepare(`SELECT headline, body FROM news_bulletins ORDER BY id DESC LIMIT 2`)
+      .all() as Array<{ headline: string; body: string }>;
+    const newsSummary =
+      bulletinsForSummary.map((b) => `${b.headline}: ${b.body}`).join(' · ') ||
+      VERIFIED_DEC_2026_FACTS[0].body;
+    db.prepare(`
+      INSERT INTO radio_shows (hour_slot, title, presenter_name, presenter_voice, preset_mood, script_text, news_summary, shoutouts_json, slides_json, track_ids_json, audio_base64, duration_sec)
+      VALUES (?, ?, ?, ?, ?, ?, ?, '[]', '[]', ?, NULL, 3600)
+      ON CONFLICT(hour_slot) DO NOTHING
+    `).run(
+      currentHourSlot,
+      blk.showTitle,
+      blk.hostsLabel,
+      p1Persona.voice,
+      `${blk.timeWindowLabel} · ${blk.showTitle}`,
+      composed.part1Script,
+      newsSummary,
+      JSON.stringify(defaultShowTracks.map((t) => t.id))
+    );
+    currentShow = db.prepare('SELECT * FROM radio_shows WHERE hour_slot = ?').get(currentHourSlot) as Record<string, unknown> | undefined;
+  }
   const archiveShows = db.prepare(`
     SELECT id, hour_slot, title, presenter_name, presenter_voice, preset_mood, news_summary, duration_sec, created_at
     FROM radio_shows ORDER BY hour_slot DESC LIMIT 12
@@ -895,6 +1032,7 @@ app.get('/api/bootstrap', optionalAuth, (req: AuthRequest, res) => {
   const tracks = db.prepare(`
     SELECT t.*, COALESCE(a.name, 'Zambian Artist') as artist_name, COALESCE(a.city, 'Lusaka') as artist_city, a.accent_color
     FROM tracks t LEFT JOIN artists a ON a.id = t.artist_id
+    WHERE COALESCE(t.status, 'approved') = 'approved'
     ORDER BY t.id DESC
   `).all() as Array<Record<string, unknown>>;
 
@@ -904,28 +1042,9 @@ app.get('/api/bootstrap', optionalAuth, (req: AuthRequest, res) => {
     ORDER BY p.upvotes DESC, p.id DESC
   `).all() as Array<Record<string, unknown>>;
 
-  // Random community playlist rotation queue for multi-hour radio playback
-  const radioTrackIdSet = new Set<number>();
-  for (const pl of playlists) {
-    if (pl.radio_status === 'approved' || pl.radio_status === 'submitted') {
-      try {
-        const ids = JSON.parse(String(pl.track_ids_json || '[]')) as number[];
-        for (const tid of ids) {
-          if (typeof tid === 'number') radioTrackIdSet.add(tid);
-        }
-      } catch {
-        // ignore invalid json
-      }
-    }
-  }
-  for (const tr of tracks) {
-    radioTrackIdSet.add(Number(tr.id));
-  }
-  const playlistQueue = Array.from(radioTrackIdSet);
-  for (let i = playlistQueue.length - 1; i > 0; i -= 1) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [playlistQueue[i], playlistQueue[j]] = [playlistQueue[j], playlistQueue[i]];
-  }
+  // Server-synchronized live music schedule & CAT daypart rotation
+  const liveMusicSchedule = resolveLiveMusicSchedule(db);
+  const playlistQueue = liveMusicSchedule.orderedTrackIds;
 
   const radioComments = currentShow
     ? db.prepare(`
@@ -989,11 +1108,18 @@ app.get('/api/bootstrap', optionalAuth, (req: AuthRequest, res) => {
     ).c;
 
     const gbuzzToday = (
-      db.prepare(`SELECT COALESCE(SUM(delta), 0) as c FROM ledger_entries WHERE user_id = ? AND currency = 'GBUZZ' AND delta > 0 AND entry_type IN ('RADIO_LISTEN', 'SPONSOR_ENGAGE') AND substr(created_at, 1, 10) = ?`).get(
+      db.prepare(`SELECT COALESCE(SUM(delta), 0) as c FROM ledger_entries WHERE user_id = ? AND currency = 'GBUZZ' AND delta > 0 AND entry_type IN ('RADIO_LISTEN', 'SPONSOR_ENGAGE', 'BRAND_LIVE_WATCH') AND substr(created_at, 1, 10) = ?`).get(
         req.user.id,
         dayKey
       ) as { c: number }
     ).c;
+
+    const myTracks = db.prepare(`
+      SELECT t.*, COALESCE(a.name, 'Zambian Artist') as artist_name, COALESCE(a.city, 'Lusaka') as artist_city, a.accent_color
+      FROM tracks t LEFT JOIN artists a ON a.id = t.artist_id
+      WHERE t.uploaded_by = ?
+      ORDER BY t.id DESC
+    `).all(req.user.id);
 
     userData = {
       user: req.user,
@@ -1002,6 +1128,7 @@ app.get('/api/bootstrap', optionalAuth, (req: AuthRequest, res) => {
       myBids,
       myCashouts,
       myReceipts,
+      myTracks,
       dailyUsage: {
         scansToday,
         radioMinsToday,
@@ -1030,27 +1157,48 @@ app.get('/api/bootstrap', optionalAuth, (req: AuthRequest, res) => {
     for (const r of claimedRows) claimedSet.add(r.advert_id);
   }
 
-  const adverts = rawAdverts.map((a) => ({
-    id: Number(a.id),
-    campaignId: a.campaign_id ? Number(a.campaign_id) : null,
-    campaignTitle: a.campaign_title ? String(a.campaign_title) : null,
-    brandName: String(a.brand_name),
-    title: String(a.title),
-    body: String(a.body),
-    imageUrl: String(a.image_url),
-    audioUrl: a.audio_url ? String(a.audio_url) : null,
-    durationSec: Number(a.duration_sec || 30),
-    voiceStyle: a.voice_style ? String(a.voice_style) : 'energetic',
-    ctaType: a.cta_type ? String(a.cta_type) : 'CODE',
-    ctaValue: a.cta_value ? String(a.cta_value) : null,
-    daypartTier: a.daypart_tier ? String(a.daypart_tier) : 'standard',
-    impressionsCount: Number(a.impressions_count || 0),
-    clicksCount: Number(a.clicks_count || 0),
-    claimCode: a.claim_code ? String(a.claim_code) : null,
-    juzzupReward: Number(a.juzzup_reward || 1),
-    sourceUrls: JSON.parse(String(a.source_urls_json || '[]')),
-    claimedByMe: claimedSet.has(Number(a.id)),
-  }));
+  const adverts = rawAdverts.map((a) => {
+    let parsedGallery: string[] = [];
+    let parsedGenres: string[] = [];
+    try {
+      const rawG = JSON.parse(String(a.gallery_images_json || '[]')) as unknown[];
+      if (Array.isArray(rawG)) {
+        parsedGallery = rawG.map((u) => String(u || '').trim()).filter(Boolean);
+      }
+    } catch {}
+    try {
+      const rawGen = JSON.parse(String(a.matched_genres_json || '[]')) as unknown[];
+      if (Array.isArray(rawGen)) {
+        parsedGenres = rawGen.map((g) => String(g || '').trim()).filter(Boolean);
+      }
+    } catch {}
+    const primaryImg = String(a.image_url);
+    const galleryImageUrls = Array.from(new Set([primaryImg, ...parsedGallery].filter(Boolean)));
+    return {
+      id: Number(a.id),
+      campaignId: a.campaign_id ? Number(a.campaign_id) : null,
+      campaignTitle: a.campaign_title ? String(a.campaign_title) : null,
+      brandName: String(a.brand_name),
+      title: String(a.title),
+      body: String(a.body),
+      imageUrl: primaryImg,
+      galleryImageUrls,
+      matchedGenres: parsedGenres,
+      musicCorrelationNote: a.music_correlation_note ? String(a.music_correlation_note) : null,
+      audioUrl: a.audio_url ? String(a.audio_url) : null,
+      durationSec: Number(a.duration_sec || 30),
+      voiceStyle: a.voice_style ? String(a.voice_style) : 'energetic',
+      ctaType: a.cta_type ? String(a.cta_type) : 'CODE',
+      ctaValue: a.cta_value ? String(a.cta_value) : null,
+      daypartTier: a.daypart_tier ? String(a.daypart_tier) : 'standard',
+      impressionsCount: Number(a.impressions_count || 0),
+      clicksCount: Number(a.clicks_count || 0),
+      claimCode: a.claim_code ? String(a.claim_code) : null,
+      juzzupReward: Number(a.juzzup_reward || 1),
+      sourceUrls: JSON.parse(String(a.source_urls_json || '[]')),
+      claimedByMe: claimedSet.has(Number(a.id)),
+    };
+  });
 
   const currentShowLikesCount = currentShow
     ? (
@@ -1076,8 +1224,8 @@ app.get('/api/bootstrap', optionalAuth, (req: AuthRequest, res) => {
     )
     .all() as Array<Record<string, unknown>>;
 
-  const utcHourNum = new Date().getUTCHours();
-  const shortHour = currentHourSlot.slice(11, 16);
+  const catHourNum = catCtx.catParts.catHour;
+  const shortHour = catCtx.catParts.shortHourStr;
 
   const activeChannelsRaw = db.prepare(`
     SELECT c.*,
@@ -1088,9 +1236,9 @@ app.get('/api/bootstrap', optionalAuth, (req: AuthRequest, res) => {
       e.interaction_mode as episode_interaction_mode,
       e.duration_sec as episode_duration_sec,
       e.commercial_advert_id as episode_commercial_advert_id,
-      CASE WHEN e.audio_base64 IS NOT NULL AND length(e.audio_base64) > 0 THEN 1 ELSE 0 END as episode_has_audio,
-      CASE WHEN e.part2_audio_base64 IS NOT NULL AND length(e.part2_audio_base64) > 0 THEN 1 ELSE 0 END as episode_has_part2,
-      CASE WHEN e.commercial_audio_base64 IS NOT NULL AND length(e.commercial_audio_base64) > 0 THEN 1 ELSE 0 END as episode_has_commercial
+      CASE WHEN (e.audio_url IS NOT NULL AND length(e.audio_url) > 0) OR (e.audio_base64 IS NOT NULL AND length(e.audio_base64) > 0) THEN 1 ELSE 0 END as episode_has_audio,
+      CASE WHEN (e.part2_audio_url IS NOT NULL AND length(e.part2_audio_url) > 0) OR (e.part2_audio_base64 IS NOT NULL AND length(e.part2_audio_base64) > 0) THEN 1 ELSE 0 END as episode_has_part2,
+      CASE WHEN (e.commercial_audio_url IS NOT NULL AND length(e.commercial_audio_url) > 0) OR (e.commercial_audio_base64 IS NOT NULL AND length(e.commercial_audio_base64) > 0) THEN 1 ELSE 0 END as episode_has_commercial
     FROM radio_channels c
     LEFT JOIN radio_channel_episodes e
       ON e.channel_id = c.id AND e.hour_slot = ?
@@ -1125,8 +1273,26 @@ app.get('/api/bootstrap', optionalAuth, (req: AuthRequest, res) => {
         isActive: Number(t.is_active) === 1,
       }));
 
-    const slotMatch = chTopics.find((t) => t.hourSlot === currentHourSlot || t.hourSlot === shortHour);
-    const activeTopic = slotMatch || (chTopics.length > 0 ? chTopics[utcHourNum % chTopics.length] : null);
+    const slotMatch = chTopics.find((t) => topicMatchesCatSlot(t.hourSlot, currentHourSlot, catHourNum));
+    const activeHourSchedule = findActiveScheduleBlockForChannel(chSlug, catHourNum, catCtx.hours);
+    const activeTopic =
+      slotMatch ||
+      (activeHourSchedule
+        ? {
+            id: -(activeHourSchedule.hourIndex + 100),
+            channelId: chId,
+            title: activeHourSchedule.showTitle,
+            topicBrief: composeFullPodcastScriptsFromHourBlock(activeHourSchedule).summary,
+            scriptGuidance: activeHourSchedule.segment1Script,
+            hourSlot: activeHourSchedule.timeWindowLabel,
+            interactionMode: activeHourSchedule.interactionMode,
+            coverImageUrl: ch.cover_image_url ? String(ch.cover_image_url) : null,
+            sortOrder: activeHourSchedule.hourIndex,
+            isActive: activeHourSchedule.isActive,
+          }
+        : chTopics.length > 0
+        ? chTopics[catHourNum % chTopics.length]
+        : null);
 
     return {
       id: chId,
@@ -1135,17 +1301,17 @@ app.get('/api/bootstrap', optionalAuth, (req: AuthRequest, res) => {
       category: String(ch.category),
       description: String(ch.description),
       format: chFormat,
-      interactionMode: chInteractionMode,
+      interactionMode: activeHourSchedule?.interactionMode || chInteractionMode,
       dualHost: Number(ch.dual_host) === 1,
-      hostOneName: String(ch.host_one_name || 'DJ Mwape'),
+      hostOneName: activeHourSchedule?.hostOneName || String(ch.host_one_name || 'DJ Mwape'),
       hostOneVoice: String(ch.host_one_voice || 'Puck'),
-      hostTwoName: ch.host_two_name ? String(ch.host_two_name) : null,
+      hostTwoName: activeHourSchedule ? activeHourSchedule.hostTwoName : ch.host_two_name ? String(ch.host_two_name) : null,
       hostTwoVoice: ch.host_two_voice ? String(ch.host_two_voice) : null,
       topicPrompt: String(ch.topic_prompt || ''),
       accentColor: String(ch.accent_color || '#FB923C'),
       coverImageUrl: ch.cover_image_url ? String(ch.cover_image_url) : null,
       sponsorName: ch.sponsor_name ? String(ch.sponsor_name) : null,
-      languageFocus: ch.language_focus ? String(ch.language_focus) : 'English',
+      languageFocus: activeHourSchedule?.languageFocus || (ch.language_focus ? String(ch.language_focus) : 'English'),
       activeListeners: Number(ch.active_listeners || 18),
       musicIntervalSec: Number(ch.music_interval_sec || 180),
       isActive: Number(ch.is_active) === 1,
@@ -1172,10 +1338,10 @@ app.get('/api/bootstrap', optionalAuth, (req: AuthRequest, res) => {
     };
   });
 
-  // Clock synchronization: seconds elapsed within current hour (0..3599)
+  // Clock synchronization: seconds elapsed within current CAT hour (0..3599)
   const nowDate = new Date();
-  const secondsIntoHour = nowDate.getUTCMinutes() * 60 + nowDate.getUTCSeconds();
-  const catClock = getCatClockSnapshot(nowDate);
+  const secondsIntoHour = catCtx.catParts.secondsIntoHour;
+  const catClock = catCtx.clockSnapshot;
   const liveGuestSlots = db
     .prepare(
       `SELECT g.id, g.channel_id, c.name as channel_name, c.slug as channel_slug,
@@ -1188,10 +1354,41 @@ app.get('/api/bootstrap', optionalAuth, (req: AuthRequest, res) => {
     )
     .all();
 
+  const liveStreams = listEnrichedLiveStreams(req.user?.id ?? null);
+
   res.json({
     serverTimeIso: nowDate.toISOString(),
     secondsIntoHour,
     catClock,
+    broadcast24h: {
+      packDate: catCtx.packDate,
+      currentCatHour: catHourNum,
+      shortHourStr: shortHour,
+      catHourOverride: catCtx.catHourOverride,
+      verbatimMode: catCtx.verbatimMode,
+      currentHourBlock: catCtx.currentHourBlock,
+      sixtyMinClock: catCtx.sixtyMinClock,
+      verifiedFacts: VERIFIED_DEC_2026_FACTS,
+      hours: catCtx.hours.map((h) => ({
+        hourIndex: h.hourIndex,
+        timeWindowLabel: h.timeWindowLabel,
+        channelSlug: h.channelSlug,
+        fallbackChannelName: h.fallbackChannelName,
+        showTitle: h.showTitle,
+        hostsLabel: h.hostsLabel,
+        hostOneName: h.hostOneName,
+        hostTwoName: h.hostTwoName,
+        isVoiceTrack: h.isVoiceTrack,
+        interactionMode: h.interactionMode,
+        languageFocus: h.languageFocus,
+        podA: h.podA,
+        podB: h.podB,
+        podC: h.podC,
+        verifiedFactRefs: h.verifiedFactRefs,
+        useVerbatim: h.useVerbatim,
+        isActive: h.isActive,
+      })),
+    },
     rateCard: {
       standardRates: STANDARD_SPOT_RATES,
       packages: COMMERCIAL_PACKAGES,
@@ -1215,7 +1412,7 @@ app.get('/api/bootstrap', optionalAuth, (req: AuthRequest, res) => {
             shoutouts: JSON.parse(String(currentShow.shoutouts_json || '[]')),
             slides: JSON.parse(String(currentShow.slides_json || '[]')),
             trackIds: JSON.parse(String(currentShow.track_ids_json || '[]')),
-            hasAudio: Boolean(currentShow.audio_base64),
+            hasAudio: Boolean(currentShow.audio_url || currentShow.audio_base64),
             likesCount: currentShowLikesCount,
             likedByMe,
           }
@@ -1228,10 +1425,22 @@ app.get('/api/bootstrap', optionalAuth, (req: AuthRequest, res) => {
       liveGuestSlots,
       radioPresenters: RADIO_PRESENTERS.map(({ name, voice, tagline }) => ({ name, voice, tagline })),
       playlistQueue,
+      musicSchedule: {
+        mode: liveMusicSchedule.mode,
+        catHour: liveMusicSchedule.catHour,
+        catTimeLabel: liveMusicSchedule.catTimeLabel,
+        activeDaypart: liveMusicSchedule.activeDaypart,
+        currentTrackId: liveMusicSchedule.currentTrackId,
+        currentTrackIndex: liveMusicSchedule.currentTrackIndex,
+        trackElapsedSec: liveMusicSchedule.trackElapsedSec,
+        nextTrackId: liveMusicSchedule.nextTrackId,
+        anchorEpochSec: liveMusicSchedule.anchorEpochSec,
+      },
     },
     artists,
     tracks,
     playlists,
+    liveStreams,
     userData,
   });
 });
@@ -1575,8 +1784,8 @@ const pendingRadioVoiceSynthesis = new Map<number, Promise<string | null>>();
 app.get('/api/radio/shows/:id/audio', async (req, res) => {
   try {
     const showId = Number(req.params.id);
-    const show = db.prepare('SELECT id, presenter_voice, script_text, preset_mood, audio_base64 FROM radio_shows WHERE id = ?').get(showId) as
-      | { id: number; presenter_voice: string | null; script_text: string; preset_mood: string; audio_base64: string | null }
+    const show = db.prepare('SELECT id, presenter_voice, script_text, preset_mood, audio_url, audio_base64 FROM radio_shows WHERE id = ?').get(showId) as
+      | { id: number; presenter_voice: string | null; script_text: string; preset_mood: string; audio_url: string | null; audio_base64: string | null }
       | undefined;
 
     if (!show) {
@@ -1584,7 +1793,7 @@ app.get('/api/radio/shows/:id/audio', async (req, res) => {
       return;
     }
 
-    let base64 = show.audio_base64;
+    let base64 = readGeneratedAudioBase64(show.audio_url, show.audio_base64);
     if (!base64) {
       let inflight = pendingRadioVoiceSynthesis.get(showId);
       if (!inflight) {
@@ -1596,7 +1805,8 @@ app.get('/api/radio/shows/:id/audio', async (req, res) => {
             voiceName: show.presenter_voice || undefined,
           });
           if (generated) {
-            db.prepare('UPDATE radio_shows SET audio_base64 = ? WHERE id = ?').run(generated, showId);
+            const url = saveGeneratedWavFile(generated, 'shows', `show_${showId}`);
+            db.prepare('UPDATE radio_shows SET audio_url = ?, audio_base64 = NULL WHERE id = ?').run(url, showId);
           }
           return generated;
         })();
@@ -1655,12 +1865,62 @@ interface ChannelTopicRow {
   sort_order: number;
 }
 
+function getEffectiveCatContext() {
+  const catHourOverride = getEffectiveCatHourOverride(db);
+  const now = new Date();
+  const catParts = getLusakaCatParts(now, catHourOverride);
+  const clockSnapshot = getCatClockSnapshot(now, catHourOverride);
+  const verbatimMode = getSettingString(db, 'broadcast_verbatim_mode', '1') !== '0';
+  const packDate = getSettingString(db, 'broadcast_pack_date', BROADCAST_PACK_DATE_DEFAULT);
+  let sixtyMinClock: SixtyMinClockSegment[] = STANDARD_60MIN_CLOCK_DEFAULT;
+  try {
+    const rawClock = getSettingString(db, 'broadcast_clock_json', '');
+    if (rawClock) {
+      const parsed = JSON.parse(rawClock) as SixtyMinClockSegment[];
+      if (Array.isArray(parsed) && parsed.length > 0) sixtyMinClock = parsed;
+    }
+  } catch {
+    sixtyMinClock = STANDARD_60MIN_CLOCK_DEFAULT;
+  }
+  const hours = get24HourScheduleRows(db);
+  const currentHourBlock =
+    hours.find((h) => h.hourIndex === catParts.catHour) ||
+    DEFAULT_24H_BROADCAST_PACK[catParts.catHour] ||
+    hours[0];
+  return {
+    catHourOverride,
+    catParts,
+    clockSnapshot,
+    verbatimMode,
+    packDate,
+    sixtyMinClock,
+    hours,
+    currentHourBlock,
+  };
+}
+
+function topicMatchesCatSlot(topicSlot: string | null | undefined, baseHourSlot: string, catHour: number): boolean {
+  if (!topicSlot || !topicSlot.trim()) return false;
+  const s = topicSlot.trim();
+  const hh = `${String(catHour).padStart(2, '0')}:00`;
+  if (s === baseHourSlot || s === hh || s === String(catHour)) return true;
+  const rangeMatch = /^(\d{1,2}):00\s*[–-]\s*(\d{1,2}):00/.exec(s);
+  if (rangeMatch) {
+    const startH = Number(rangeMatch[1]);
+    const endH = Number(rangeMatch[2]);
+    if (startH < endH) return catHour >= startH && catHour < endH;
+    return catHour >= startH || catHour < endH;
+  }
+  return s.startsWith(hh);
+}
+
 function resolveActiveChannelTopic(
   channelId: number,
   baseHourSlot: string,
   topicIdOverride?: number,
   topicOffset = 0
 ): { activeTopic: ChannelTopicRow | null; nextTopicTitle: string | null } {
+  const catCtx = getEffectiveCatContext();
   const topics = db
     .prepare(
       `SELECT id, channel_id, title, topic_brief, script_guidance, hour_slot, interaction_mode, cover_image_url, sort_order
@@ -1679,10 +1939,8 @@ function resolveActiveChannelTopic(
     idx = topics.findIndex((t) => t.id === topicIdOverride);
   }
   if (idx < 0) {
-    const shortHour = baseHourSlot.slice(11, 16);
-    const slotIdx = topics.findIndex((t) => t.hour_slot === baseHourSlot || t.hour_slot === shortHour);
-    const utcHour = new Date().getUTCHours();
-    const baseIdx = slotIdx >= 0 ? slotIdx : utcHour % topics.length;
+    const slotIdx = topics.findIndex((t) => topicMatchesCatSlot(t.hour_slot, baseHourSlot, catCtx.catParts.catHour));
+    const baseIdx = slotIdx >= 0 ? slotIdx : catCtx.catParts.catHour % topics.length;
     idx = (baseIdx + Math.max(0, topicOffset)) % topics.length;
   }
 
@@ -1700,7 +1958,8 @@ async function getOrGenerateChannelEpisode(
   channelId: number,
   forceRefresh = false,
   topicIdOverride?: number,
-  topicOffset = 0
+  topicOffset = 0,
+  hourIndexOverride?: number
 ): Promise<ChannelEpisodePayload> {
   const ch = db.prepare('SELECT * FROM radio_channels WHERE id = ?').get(channelId) as
     | {
@@ -1723,15 +1982,63 @@ async function getOrGenerateChannelEpisode(
     | undefined;
   if (!ch) throw new Error('Radio channel not found');
 
-  const baseHourSlot = new Date().toISOString().slice(0, 13) + ':00';
-  const { activeTopic, nextTopicTitle } = resolveActiveChannelTopic(channelId, baseHourSlot, topicIdOverride, topicOffset);
+  const catCtx = getEffectiveCatContext();
+  const effectiveCatHour =
+    typeof hourIndexOverride === 'number' && hourIndexOverride >= 0 && hourIndexOverride <= 23
+      ? hourIndexOverride
+      : catCtx.catParts.catHour;
+  const catPartsForGen = getLusakaCatParts(new Date(), effectiveCatHour);
+  const baseHourSlot = catPartsForGen.hourSlotKey;
+  const { activeTopic, nextTopicTitle: topicNextTitle } = resolveActiveChannelTopic(
+    channelId,
+    baseHourSlot,
+    topicIdOverride,
+    topicOffset
+  );
+
+  // Check if an explicit CAT schedule block applies (when not overridden by a custom admin topic/offset)
+  const adminPinnedTopic =
+    Boolean(topicIdOverride) ||
+    Boolean(activeTopic && topicMatchesCatSlot(activeTopic.hour_slot, baseHourSlot, effectiveCatHour));
+  const scheduleCandidates = catCtx.hours.filter((h) => h.isActive && h.channelSlug === ch.slug);
+  let matchedScheduleBlock: HourlyBroadcastScriptBlock | null = null;
+  if (!adminPinnedTopic) {
+    if (topicOffset > 0 && scheduleCandidates.length > 0) {
+      const basePos = Math.max(
+        0,
+        scheduleCandidates.findIndex((h) => h.hourIndex === effectiveCatHour)
+      );
+      matchedScheduleBlock = scheduleCandidates[(basePos + topicOffset) % scheduleCandidates.length];
+    } else {
+      matchedScheduleBlock = findActiveScheduleBlockForChannel(ch.slug, effectiveCatHour, catCtx.hours);
+    }
+  }
+
   const effectiveInteractionMode: 'ai_dual' | 'ai_live_interview' =
+    matchedScheduleBlock?.interactionMode ||
     activeTopic?.interaction_mode ||
     (ch.interaction_mode === 'ai_live_interview' ? 'ai_live_interview' : 'ai_dual');
+  const effectiveHostOneName = matchedScheduleBlock?.hostOneName || ch.host_one_name;
+  const effectiveHostOneVoice = pickPresenterPersona(effectiveHostOneName || ch.host_one_voice).voice;
+  const effectiveHostTwoName = matchedScheduleBlock
+    ? matchedScheduleBlock.hostTwoName
+    : ch.host_two_name;
+  const effectiveHostTwoVoice = effectiveHostTwoName
+    ? pickPresenterPersona(effectiveHostTwoName || ch.host_two_voice, 'cohost').voice
+    : ch.host_two_voice;
+  const effectiveLanguage = matchedScheduleBlock?.languageFocus || ch.language_focus || 'English';
   const effectiveCover = activeTopic?.cover_image_url || ch.cover_image_url || null;
+  const nextTopicTitle =
+    matchedScheduleBlock
+      ? catCtx.hours.find((h) => h.hourIndex === (matchedScheduleBlock!.hourIndex + 1) % 24)?.showTitle ||
+        topicNextTitle
+      : topicNextTitle;
+
   const episodeHourKey =
-    !topicIdOverride && topicOffset === 0
+    !topicIdOverride && topicOffset === 0 && hourIndexOverride === undefined
       ? baseHourSlot
+      : hourIndexOverride !== undefined
+      ? `${baseHourSlot}#h${hourIndexOverride}`
       : `${baseHourSlot}#t${activeTopic?.id || topicOffset}`;
 
   if (!forceRefresh) {
@@ -1747,6 +2054,9 @@ async function getOrGenerateChannelEpisode(
           host_two_name: string | null;
           dual_host: number;
           interaction_mode: string;
+          audio_url: string | null;
+          part2_audio_url: string | null;
+          commercial_audio_url: string | null;
           audio_base64: string | null;
           part2_audio_base64: string | null;
           commercial_audio_base64: string | null;
@@ -1756,7 +2066,12 @@ async function getOrGenerateChannelEpisode(
         }
       | undefined;
 
-    if (cached && cached.audio_base64 && (!activeTopic || !cached.topic_id || cached.topic_id === activeTopic.id)) {
+    const cachedAudio1 = cached ? readGeneratedAudioBase64(cached.audio_url, cached.audio_base64) : null;
+    if (
+      cached &&
+      cachedAudio1 &&
+      (matchedScheduleBlock || !activeTopic || !cached.topic_id || cached.topic_id === activeTopic.id)
+    ) {
       return {
         id: cached.id,
         topicId: cached.topic_id || activeTopic?.id || null,
@@ -1768,9 +2083,9 @@ async function getOrGenerateChannelEpisode(
         hostOneName: cached.host_one_name,
         hostTwoName: cached.host_two_name,
         dualHost: cached.dual_host === 1,
-        audioBase64: cached.audio_base64,
-        part2AudioBase64: cached.part2_audio_base64,
-        commercialAudioBase64: cached.commercial_audio_base64,
+        audioBase64: cachedAudio1,
+        part2AudioBase64: readGeneratedAudioBase64(cached.part2_audio_url, cached.part2_audio_base64),
+        commercialAudioBase64: readGeneratedAudioBase64(cached.commercial_audio_url, cached.commercial_audio_base64),
         commercialAdvertId: cached.commercial_advert_id,
         durationSec: cached.duration_sec,
         sources: JSON.parse(cached.sources_json || '[]') as Array<{ title: string; uri: string }>,
@@ -1799,30 +2114,67 @@ async function getOrGenerateChannelEpisode(
         | { id: number; brand_name: string; title: string; body: string; claim_code: string | null }
         | undefined;
 
+      const adObj = commercialAdvertRow
+        ? {
+            id: commercialAdvertRow.id,
+            brandName: commercialAdvertRow.brand_name,
+            title: commercialAdvertRow.title,
+            body: commercialAdvertRow.body,
+            claimCode: commercialAdvertRow.claim_code,
+          }
+        : null;
+
+      const liveSync =
+        hourIndexOverride === undefined
+          ? {
+              catHour: effectiveCatHour,
+              catMinute: catPartsForGen.catMinute,
+              catTimeStr: catCtx.clockSnapshot.catTimeStr,
+            }
+          : null;
+      const composedScheduleBlock = matchedScheduleBlock
+        ? composeFullPodcastScriptsFromHourBlock(matchedScheduleBlock, adObj, liveSync)
+        : null;
+      const useVerbatimPkg = Boolean(
+        matchedScheduleBlock && catCtx.verbatimMode && matchedScheduleBlock.useVerbatim
+      );
+      const verbatimPackage = useVerbatimPkg ? composedScheduleBlock : null;
+
+      const effectiveDualHost = matchedScheduleBlock
+        ? Boolean(matchedScheduleBlock.hostTwoName)
+        : ch.dual_host === 1;
+
       const generated = await generateChannelPodcastEpisodeWithGemini({
         channelName: ch.name,
         channelCategory: ch.category,
-        topicTitle: activeTopic?.title,
-        topicPrompt: activeTopic?.topic_brief || ch.topic_prompt,
-        scriptGuidance: activeTopic?.script_guidance || null,
+        topicTitle: matchedScheduleBlock?.showTitle || activeTopic?.title,
+        topicPrompt: composedScheduleBlock
+          ? composedScheduleBlock.summary
+          : activeTopic?.topic_brief || ch.topic_prompt,
+        scriptGuidance: composedScheduleBlock
+          ? composedScheduleBlock.fullTranscript
+          : activeTopic?.script_guidance || null,
+        verbatimPackage,
         interactionMode: effectiveInteractionMode,
-        dualHost: ch.dual_host === 1,
-        hostOneName: ch.host_one_name,
-        hostOneVoice: ch.host_one_voice,
-        hostTwoName: ch.host_two_name,
-        hostTwoVoice: ch.host_two_voice,
-        languageFocus: ch.language_focus || 'English',
+        dualHost: effectiveDualHost,
+        hostOneName: effectiveHostOneName,
+        hostOneVoice: effectiveHostOneVoice,
+        hostTwoName: effectiveHostTwoName,
+        hostTwoVoice: effectiveHostTwoVoice,
+        languageFocus: effectiveLanguage,
         newsBulletins: bulletins,
-        commercialAdvert: commercialAdvertRow
-          ? {
-              id: commercialAdvertRow.id,
-              brandName: commercialAdvertRow.brand_name,
-              title: commercialAdvertRow.title,
-              body: commercialAdvertRow.body,
-              claimCode: commercialAdvertRow.claim_code,
-            }
-          : null,
+        commercialAdvert: adObj,
       });
+
+      const part1Url = generated.audioBase64
+        ? saveGeneratedWavFile(generated.audioBase64, 'episodes', `ep_ch${ch.id}_p1`)
+        : null;
+      const part2Url = generated.part2AudioBase64
+        ? saveGeneratedWavFile(generated.part2AudioBase64, 'episodes', `ep_ch${ch.id}_p2`)
+        : null;
+      const commUrl = generated.commercialAudioBase64
+        ? saveGeneratedWavFile(generated.commercialAudioBase64, 'episodes', `ep_ch${ch.id}_ad`)
+        : null;
 
       const ins = db
         .prepare(`
@@ -1830,9 +2182,10 @@ async function getOrGenerateChannelEpisode(
             channel_id, topic_id, hour_slot, title, summary,
             script_text, part2_script_text, commercial_script_text,
             host_one_name, host_two_name, dual_host, interaction_mode,
+            audio_url, part2_audio_url, commercial_audio_url,
             audio_base64, part2_audio_base64, commercial_audio_base64, commercial_advert_id,
             sources_json, duration_sec
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?)
           ON CONFLICT(channel_id, hour_slot) DO UPDATE SET
             topic_id = excluded.topic_id,
             title = excluded.title,
@@ -1844,29 +2197,32 @@ async function getOrGenerateChannelEpisode(
             host_two_name = excluded.host_two_name,
             dual_host = excluded.dual_host,
             interaction_mode = excluded.interaction_mode,
-            audio_base64 = excluded.audio_base64,
-            part2_audio_base64 = excluded.part2_audio_base64,
-            commercial_audio_base64 = excluded.commercial_audio_base64,
+            audio_url = excluded.audio_url,
+            part2_audio_url = excluded.part2_audio_url,
+            commercial_audio_url = excluded.commercial_audio_url,
+            audio_base64 = NULL,
+            part2_audio_base64 = NULL,
+            commercial_audio_base64 = NULL,
             commercial_advert_id = excluded.commercial_advert_id,
             sources_json = excluded.sources_json,
             duration_sec = excluded.duration_sec
         `)
         .run(
           ch.id,
-          activeTopic?.id ?? null,
+          matchedScheduleBlock ? null : activeTopic?.id ?? null,
           episodeHourKey,
           generated.title,
           generated.summary,
           generated.scriptText,
           generated.part2ScriptText,
           generated.commercialScriptText,
-          ch.host_one_name,
-          ch.host_two_name,
-          effectiveInteractionMode === 'ai_live_interview' ? 0 : ch.dual_host,
+          effectiveHostOneName,
+          effectiveHostTwoName,
+          effectiveDualHost ? 1 : 0,
           effectiveInteractionMode,
-          generated.audioBase64,
-          generated.part2AudioBase64,
-          generated.commercialAudioBase64,
+          part1Url,
+          part2Url,
+          commUrl,
           commercialAdvertRow?.id ?? null,
           JSON.stringify(generated.sources),
           generated.durationSec
@@ -1878,14 +2234,14 @@ async function getOrGenerateChannelEpisode(
 
       return {
         id: savedRow?.id || Number(ins.lastInsertRowid),
-        topicId: activeTopic?.id ?? null,
+        topicId: matchedScheduleBlock ? null : activeTopic?.id ?? null,
         title: generated.title,
         summary: generated.summary,
         interactionMode: effectiveInteractionMode,
         coverImageUrl: effectiveCover,
-        hostOneName: ch.host_one_name,
-        hostTwoName: ch.host_two_name,
-        dualHost: effectiveInteractionMode === 'ai_dual' && ch.dual_host === 1,
+        hostOneName: effectiveHostOneName,
+        hostTwoName: effectiveHostTwoName,
+        dualHost: effectiveDualHost,
         audioBase64: generated.audioBase64,
         part2AudioBase64: generated.part2AudioBase64,
         commercialAudioBase64: generated.commercialAudioBase64,
@@ -1954,7 +2310,8 @@ app.post('/api/radio/channels/:id/interview-turn', optionalAuth, async (req: Aut
       return;
     }
 
-    const baseHourSlot = new Date().toISOString().slice(0, 13) + ':00';
+    const catCtx = getEffectiveCatContext();
+    const baseHourSlot = catCtx.catParts.hourSlotKey;
     const { activeTopic } = resolveActiveChannelTopic(channelId, baseHourSlot, topicId, 0);
     const presenterGuestName = guestName?.trim() || req.user?.display_name || 'Live Guest';
 
@@ -1968,6 +2325,8 @@ app.post('/api/radio/channels/:id/interview-turn', optionalAuth, async (req: Aut
       guestName: presenterGuestName,
       guestMessage: guestMessage?.trim() || undefined,
       history: Array.isArray(history) ? history : [],
+      catTimeStr: catCtx.clockSnapshot.catTimeStr,
+      catDaypart: catCtx.clockSnapshot.currentBlock.daypart,
     });
 
     res.json({
@@ -1977,6 +2336,7 @@ app.post('/api/radio/channels/:id/interview-turn', optionalAuth, async (req: Aut
       topicTitle: activeTopic?.title || ch.name,
       presenterReply: turn.presenterReply,
       audioBase64: turn.audioBase64,
+      catTimeStr: catCtx.clockSnapshot.catTimeStr,
     });
   } catch (err) {
     res.status(503).json({ error: err instanceof Error ? err.message : 'Live interview turn failed' });
@@ -2020,11 +2380,13 @@ app.post('/api/radio/presenter-break', optionalAuth, async (req, res) => {
     const channelRow = channelId
       ? (db
           .prepare(
-            `SELECT name, topic_prompt, sponsor_name, dual_host, host_one_name, host_one_voice, host_two_name, host_two_voice
+            `SELECT id, slug, name, topic_prompt, sponsor_name, dual_host, host_one_name, host_one_voice, host_two_name, host_two_voice
              FROM radio_channels WHERE id = ?`
           )
           .get(Number(channelId)) as
           | {
+              id: number;
+              slug: string;
               name: string;
               topic_prompt: string;
               sponsor_name: string | null;
@@ -2063,9 +2425,19 @@ app.post('/api/radio/presenter-break', optionalAuth, async (req, res) => {
       )
       .all() as Array<{ displayName: string; body: string }>;
 
+    const catCtx = getEffectiveCatContext();
+    const scheduleBlock = channelRow
+      ? findActiveScheduleBlockForChannel(channelRow.slug, catCtx.catParts.catHour, catCtx.hours)
+      : catCtx.currentHourBlock?.isActive
+      ? catCtx.currentHourBlock
+      : null;
+
+    const effectiveHostOne = scheduleBlock?.hostOneName || channelRow?.host_one_name;
+    const effectiveHostTwo = scheduleBlock ? scheduleBlock.hostTwoName : channelRow?.host_two_name;
     const chosenPersona = pickPresenterPersona(
-      channelRow?.host_one_voice || presenterVoice || showRow?.presenter_voice
+      effectiveHostOne || channelRow?.host_one_voice || presenterVoice || showRow?.presenter_voice
     );
+    const coHostPersona = effectiveHostTwo ? pickPresenterPersona(effectiveHostTwo, 'cohost') : null;
     const resolvedSegmentType: 'song_intro_fact' | 'news_bridge' | 'shoutout_interaction' =
       segmentType === 'news_bridge'
         ? 'news_bridge'
@@ -2073,24 +2445,66 @@ app.post('/api/radio/presenter-break', optionalAuth, async (req, res) => {
         ? 'shoutout_interaction'
         : 'song_intro_fact';
 
+    const activeAds = db
+      .prepare(
+        `SELECT id, brand_name, title, body, claim_code, matched_genres_json, music_correlation_note
+         FROM radio_adverts
+         WHERE is_active = 1
+         ORDER BY id DESC`
+      )
+      .all() as Array<{
+      id: number;
+      brand_name: string;
+      title: string;
+      body: string;
+      claim_code: string | null;
+      matched_genres_json: string | null;
+      music_correlation_note: string | null;
+    }>;
+    const trackGenreLow = (track?.genre || '').trim().toLowerCase();
+    const matchedAdRow =
+      activeAds.find((ad) => {
+        try {
+          const genres = JSON.parse(ad.matched_genres_json || '[]') as string[];
+          return (
+            Array.isArray(genres) &&
+            genres.some((g) => g.toLowerCase() === trackGenreLow || g.toLowerCase().includes(trackGenreLow))
+          );
+        } catch {
+          return false;
+        }
+      }) || activeAds[0] || null;
+
     const result = await generateLivePresenterBreakWithGemini({
       trackTitle: track?.title || 'Zambian Sunset Groove',
       artistName: track?.artist_name || 'Kalindula Collective',
       artistCity: track?.artist_city || 'Lusaka',
       genre: track?.genre || 'Zed Afro-Pop',
       presenterVoice: chosenPersona.voice,
-      presenterName: channelRow?.host_one_name || chosenPersona.name,
+      presenterName: effectiveHostOne || chosenPersona.name,
       segmentType: resolvedSegmentType,
       newsBulletins: bulletins,
       shoutouts,
       comments,
       channelName: channelRow?.name,
-      channelTopic: channelRow?.topic_prompt,
+      channelTopic: scheduleBlock ? scheduleBlock.segment1Script : channelRow?.topic_prompt,
       sponsorName: channelRow?.sponsor_name,
-      showTitle: showRow?.title,
-      dualHost: channelRow ? channelRow.dual_host === 1 : false,
-      hostTwoName: channelRow?.host_two_name,
-      hostTwoVoice: channelRow?.host_two_voice,
+      showTitle: scheduleBlock?.showTitle || showRow?.title,
+      dualHost: scheduleBlock ? Boolean(scheduleBlock.hostTwoName) : channelRow ? channelRow.dual_host === 1 : false,
+      hostTwoName: effectiveHostTwo || null,
+      hostTwoVoice: coHostPersona?.voice || channelRow?.host_two_voice,
+      catTimeStr: catCtx.clockSnapshot.catTimeStr,
+      catDaypart: catCtx.clockSnapshot.currentBlock.daypart,
+      catWindowLabel: scheduleBlock?.timeWindowLabel || catCtx.currentHourBlock?.timeWindowLabel,
+      correlatedAdvert: matchedAdRow
+        ? {
+            brandName: matchedAdRow.brand_name,
+            title: matchedAdRow.title,
+            body: matchedAdRow.body,
+            claimCode: matchedAdRow.claim_code,
+            musicCorrelationNote: matchedAdRow.music_correlation_note,
+          }
+        : null,
     });
 
     res.json({
@@ -2102,14 +2516,233 @@ app.post('/api/radio/presenter-break', optionalAuth, async (req, res) => {
       presenterVoice: result.presenterVoice,
       audioBase64: result.audioBase64,
       sources: result.sources,
+      catTimeStr: catCtx.clockSnapshot.catTimeStr,
+      correlatedAdvertId: matchedAdRow ? matchedAdRow.id : null,
+      correlatedBrandName: matchedAdRow ? matchedAdRow.brand_name : null,
     });
   } catch (err) {
     res.status(503).json({ error: err instanceof Error ? err.message : 'Live presenter break unavailable' });
   }
 });
 
+const presenterInteractHits = new Map<string, number[]>();
+
+app.post('/api/radio/presenter-interact', optionalAuth, async (req: AuthRequest, res) => {
+  try {
+    const rateKey = req.user ? `u:${req.user.id}` : `ip:${req.ip || 'anon'}`;
+    const now = Date.now();
+    const recentHits = (presenterInteractHits.get(rateKey) || []).filter((ts) => now - ts < 5 * 60_000);
+    if (recentHits.length >= 25) {
+      res.status(429).json({ error: 'Whoa, busy studio line! Wait a moment before messaging the presenter again.' });
+      return;
+    }
+    recentHits.push(now);
+    presenterInteractHits.set(rateKey, recentHits);
+
+    const {
+      channelId,
+      trackId,
+      topicId,
+      showId,
+      listenerName,
+      listenerCity,
+      message,
+      intent,
+      history,
+    } = req.body as {
+      channelId?: number;
+      trackId?: number;
+      topicId?: number;
+      showId?: number;
+      listenerName?: string;
+      listenerCity?: string;
+      message?: string;
+      intent?: ListenerInteractionIntent;
+      history?: Array<{ speaker: 'listener' | 'presenter'; text: string }>;
+    };
+
+    const trimmedMsg = typeof message === 'string' ? message.trim().slice(0, 280) : '';
+    if (!trimmedMsg) {
+      res.status(400).json({ error: 'Write a message, question, song request, or shout-out for the AI presenter.' });
+      return;
+    }
+
+    const allowedIntents: ListenerInteractionIntent[] = ['chat', 'shoutout', 'song_request', 'question', 'vibe_check'];
+    const safeIntent: ListenerInteractionIntent = intent && allowedIntents.includes(intent) ? intent : 'chat';
+
+    const channelRow = channelId
+      ? (db
+          .prepare(
+            `SELECT id, slug, name, category, format, topic_prompt, sponsor_name, dual_host, host_one_name, host_one_voice, host_two_name, host_two_voice
+             FROM radio_channels WHERE id = ?`
+          )
+          .get(Number(channelId)) as
+          | {
+              id: number;
+              slug: string;
+              name: string;
+              category: string;
+              format: 'music_mix' | 'podcast_talk';
+              topic_prompt: string;
+              sponsor_name: string | null;
+              dual_host: number;
+              host_one_name: string;
+              host_one_voice: string;
+              host_two_name: string | null;
+              host_two_voice: string | null;
+            }
+          | undefined)
+      : (db
+          .prepare(
+            `SELECT id, slug, name, category, format, topic_prompt, sponsor_name, dual_host, host_one_name, host_one_voice, host_two_name, host_two_voice
+             FROM radio_channels ORDER BY sort_order ASC, id ASC LIMIT 1`
+          )
+          .get() as
+          | {
+              id: number;
+              slug: string;
+              name: string;
+              category: string;
+              format: 'music_mix' | 'podcast_talk';
+              topic_prompt: string;
+              sponsor_name: string | null;
+              dual_host: number;
+              host_one_name: string;
+              host_one_voice: string;
+              host_two_name: string | null;
+              host_two_voice: string | null;
+            }
+          | undefined);
+
+    const track = trackId
+      ? (db
+          .prepare(
+            `SELECT t.id, t.title, t.genre, a.name as artist_name, a.city as artist_city
+             FROM tracks t JOIN artists a ON a.id = t.artist_id WHERE t.id = ?`
+          )
+          .get(Number(trackId)) as
+          | { id: number; title: string; genre: string | null; artist_name: string; artist_city: string }
+          | undefined)
+      : undefined;
+
+    const availableTracks =
+      channelRow?.format === 'music_mix'
+        ? (db
+            .prepare(
+              `SELECT t.id, t.title, t.genre, a.name as artistName
+               FROM tracks t JOIN artists a ON a.id = t.artist_id
+               WHERE t.status = 'approved'
+               ORDER BY t.id ASC LIMIT 24`
+            )
+            .all() as Array<{ id: number; title: string; genre: string | null; artistName: string }>)
+        : [];
+
+    const catCtx = getEffectiveCatContext();
+    const baseHourSlot = catCtx.catParts.hourSlotKey;
+    const topicInfo =
+      channelRow?.format === 'podcast_talk'
+        ? resolveActiveChannelTopic(channelRow.id, baseHourSlot, topicId ? Number(topicId) : undefined, 0).activeTopic
+        : null;
+    const activeSchedule = channelRow
+      ? findActiveScheduleBlockForChannel(channelRow.slug, catCtx.catParts.catHour, catCtx.hours)
+      : null;
+
+    const effectiveHostOne = activeSchedule?.hostOneName || channelRow?.host_one_name;
+    const effectiveHostTwo = activeSchedule ? activeSchedule.hostTwoName : channelRow?.host_two_name;
+    const effectivePresenterPersona = effectiveHostOne ? pickPresenterPersona(effectiveHostOne) : null;
+    const effectiveCoHostPersona = effectiveHostTwo ? pickPresenterPersona(effectiveHostTwo, 'cohost') : null;
+
+    const resolvedListenerName = (listenerName || req.user?.display_name || 'Zoin Listener').trim().slice(0, 50) || 'Zoin Listener';
+    const resolvedCity = typeof listenerCity === 'string' && listenerCity.trim() ? listenerCity.trim().slice(0, 40) : undefined;
+
+    const result = await generateInteractivePresenterReplyWithGemini({
+      channelName: channelRow?.name || 'Zoin Live Music Mix',
+      channelCategory: channelRow?.category || 'Music Mix',
+      channelFormat: channelRow?.format || 'music_mix',
+      presenterName: effectiveHostOne,
+      presenterVoice: effectivePresenterPersona?.voice || channelRow?.host_one_voice,
+      dualHost: activeSchedule ? Boolean(activeSchedule.hostTwoName) : channelRow ? channelRow.dual_host === 1 : false,
+      hostTwoName: effectiveHostTwo,
+      hostTwoVoice: effectiveCoHostPersona?.voice || channelRow?.host_two_voice,
+      sponsorName: channelRow?.sponsor_name,
+      trackTitle: track?.title || 'Zambian Sunset Groove',
+      artistName: track?.artist_name || 'Kalindula Collective',
+      artistCity: track?.artist_city || 'Lusaka',
+      genre: track?.genre || 'Zed Afro-Pop',
+      availableTracks,
+      topicTitle: topicInfo?.title || activeSchedule?.showTitle || channelRow?.name,
+      topicBrief: topicInfo?.topic_brief || activeSchedule?.segment1Script || channelRow?.topic_prompt,
+      listenerName: resolvedListenerName,
+      listenerCity: resolvedCity,
+      listenerMessage: trimmedMsg,
+      intent: safeIntent,
+      history: Array.isArray(history) ? history.slice(-6) : [],
+      catTimeStr: catCtx.clockSnapshot.catTimeStr,
+      catDaypart: catCtx.clockSnapshot.currentBlock.daypart,
+      catWindowLabel: activeSchedule?.timeWindowLabel || catCtx.currentHourBlock?.timeWindowLabel,
+    });
+
+    if (req.user) {
+      if (safeIntent === 'shoutout') {
+        db.prepare(`INSERT INTO radio_shoutouts (user_id, message, status) VALUES (?, ?, 'aired')`).run(
+          req.user.id,
+          trimmedMsg.slice(0, 180)
+        );
+      } else if (showId && (safeIntent === 'question' || safeIntent === 'chat')) {
+        const showExists = db.prepare('SELECT id FROM radio_shows WHERE id = ?').get(Number(showId));
+        if (showExists) {
+          db.prepare('INSERT INTO radio_comments (show_id, user_id, body) VALUES (?, ?, ?)').run(
+            Number(showId),
+            req.user.id,
+            trimmedMsg.slice(0, 280)
+          );
+        }
+      }
+    }
+
+    const matchedTrack = result.suggestedTrackId
+      ? availableTracks.find((t) => t.id === result.suggestedTrackId) || null
+      : null;
+
+    res.json({
+      ok: true,
+      presenterName: result.presenterName,
+      presenterVoice: result.presenterVoice,
+      spokenText: result.spokenText,
+      actionNote: result.actionNote,
+      suggestedTrackId: result.suggestedTrackId,
+      matchedTrack,
+      audioBase64: result.audioBase64,
+      catTimeStr: catCtx.clockSnapshot.catTimeStr,
+    });
+  } catch (err) {
+    res.status(503).json({
+      error: err instanceof Error ? err.message : 'Live AI presenter is currently unavailable.',
+    });
+  }
+});
+
 app.post('/api/radio/listen-tick', requireAuth, (req: AuthRequest, res) => {
   try {
+    if (req.user!.phone_verified !== 1) {
+      res.status(403).json({ error: 'Verify your +260 phone number to unlock radio GBuzz earning.' });
+      return;
+    }
+
+    const lastTick = db
+      .prepare(`SELECT created_at FROM radio_listening_logs WHERE user_id = ? ORDER BY id DESC LIMIT 1`)
+      .get(req.user!.id) as { created_at: string } | undefined;
+    if (lastTick?.created_at) {
+      const normalizedIso = lastTick.created_at.includes('T')
+        ? lastTick.created_at
+        : lastTick.created_at.replace(' ', 'T') + 'Z';
+      const elapsedMs = Date.now() - new Date(normalizedIso).getTime();
+      if (Number.isFinite(elapsedMs) && elapsedMs < 50_000) {
+        res.status(429).json({ error: 'Please wait a full listening minute before claiming the next tick.' });
+        return;
+      }
+    }
+
     const { showId, campaignId } = req.body as { showId?: number; campaignId?: number };
     const dailyMinCap = getSettingNumber(db, 'daily_radio_minutes_cap', 60);
     const gbuzzPerMin = getSettingNumber(db, 'radio_gbuzz_per_min', 2);
@@ -2199,8 +2832,15 @@ app.post('/api/radio/shoutouts', requireAuth, (req: AuthRequest, res) => {
     res.status(400).json({ error: 'Shout-out message required' });
     return;
   }
-  db.prepare(`INSERT INTO radio_shoutouts (user_id, message, status) VALUES (?, ?, 'pending')`).run(req.user!.id, message.trim().slice(0, 180));
-  res.json({ ok: true, status: 'pending' });
+  const cleanMsg = message.trim().slice(0, 180);
+  db.prepare(`INSERT INTO radio_shoutouts (user_id, message, status) VALUES (?, ?, 'aired')`).run(req.user!.id, cleanMsg);
+  const catCtx = getEffectiveCatContext();
+  res.json({
+    ok: true,
+    status: 'aired',
+    catTimeStr: catCtx.clockSnapshot.catTimeStr,
+    shoutout: `${req.user!.display_name}: ${cleanMsg}`,
+  });
 });
 
 app.post('/api/radio/like', optionalAuth, (req: AuthRequest, res) => {
@@ -2420,6 +3060,11 @@ app.post('/api/music/tracks', requireAuth, async (req: AuthRequest, res) => {
       artistCity,
       genre,
       albumName,
+      releaseYear,
+      isExplicit,
+      rightsOwner,
+      audioSha256,
+      allowDuplicate,
       durationSec,
       bpm,
       audioDataUrl,
@@ -2438,6 +3083,11 @@ app.post('/api/music/tracks', requireAuth, async (req: AuthRequest, res) => {
       artistCity?: string;
       genre?: string;
       albumName?: string;
+      releaseYear?: number;
+      isExplicit?: boolean;
+      rightsOwner?: string;
+      audioSha256?: string;
+      allowDuplicate?: boolean;
       durationSec?: number;
       bpm?: number;
       audioDataUrl?: string;
@@ -2452,9 +3102,36 @@ app.post('/api/music/tracks', requireAuth, async (req: AuthRequest, res) => {
       createPlaylistTitle?: string;
     };
 
-    if (!title || !title.trim() || !artistName || !artistName.trim()) {
+    const cleanSubmittedTitle = (title || '').trim();
+    const cleanSubmittedArtist = (artistName || '').trim();
+    if (!cleanSubmittedTitle || !cleanSubmittedArtist) {
       res.status(400).json({ error: 'Track title and artist name are required' });
       return;
+    }
+    if (isUuidOrHashString(cleanSubmittedTitle)) {
+      res.status(400).json({ error: 'Enter a readable song title instead of a file ID or random hash.' });
+      return;
+    }
+
+    if (!audioDataUrl && !audioUrl) {
+      res.status(400).json({ error: 'Please select an audio file (MP3, WAV, M4A, or OGG) to upload.' });
+      return;
+    }
+
+    if (!allowDuplicate) {
+      const dup = findDuplicateTrack(db, {
+        audioSha256: audioSha256 || null,
+        title: cleanSubmittedTitle,
+        artistName: cleanSubmittedArtist,
+      });
+      if (dup) {
+        res.status(409).json({
+          error: `This track is already in the catalog as "${dup.title}" by ${dup.artist_name}.`,
+          duplicate: true,
+          duplicateOf: dup,
+        });
+        return;
+      }
     }
 
     let savedAudioUrl = resolveMediaUrl(audioDataUrl || audioUrl, 'music');
@@ -2462,6 +3139,11 @@ app.post('/api/music/tracks', requireAuth, async (req: AuthRequest, res) => {
     let resolvedDurationSec = durationSec ? Number(durationSec) : null;
     let resolvedAudioBytes = audioSizeBytes ? Number(audioSizeBytes) : null;
     let resolvedLowDataBytes = lowDataSizeBytes ? Number(lowDataSizeBytes) : null;
+    let extractedCover: string | null = null;
+    let extractedYear: number | null = null;
+    let extractedBpm: number | null = null;
+    let extractedAlbum: string | null = null;
+    let extractedGenre: string | null = null;
 
     if (savedAudioUrl && savedAudioUrl.startsWith('/uploads/') && !savedLowDataUrl) {
       const opt = await optimizeAudioForStreaming(savedAudioUrl, uploadsDir);
@@ -2470,34 +3152,48 @@ app.post('/api/music/tracks', requireAuth, async (req: AuthRequest, res) => {
       if (opt.durationSec) resolvedDurationSec = opt.durationSec;
       if (opt.optimizedBytes) resolvedAudioBytes = opt.optimizedBytes;
       if (opt.lowDataBytes) resolvedLowDataBytes = opt.lowDataBytes;
+      if (opt.embeddedMeta?.coverImageUrl) extractedCover = opt.embeddedMeta.coverImageUrl;
+      if (opt.embeddedMeta?.releaseYear) extractedYear = opt.embeddedMeta.releaseYear;
+      if (opt.embeddedMeta?.bpm) extractedBpm = opt.embeddedMeta.bpm;
+      if (opt.embeddedMeta?.albumName) extractedAlbum = opt.embeddedMeta.albumName;
+      if (opt.embeddedMeta?.genre) extractedGenre = opt.embeddedMeta.genre;
     }
 
-    let savedCoverUrl = resolveMediaUrl(coverDataUrl || coverImageUrl, 'covers');
+    let savedCoverUrl = resolveMediaUrl(coverDataUrl || coverImageUrl || extractedCover, 'covers');
+    const resolvedGenre = normalizeCanonicalGenre(genre?.trim() || extractedGenre || 'Zed Afro-Pop');
 
     if (!savedCoverUrl && generateAiCover) {
       const aiCover = await findOrGenerateAlbumCoverWithGemini({
-        trackTitle: title.trim(),
-        artistName: artistName.trim(),
-        genre: genre?.trim(),
+        trackTitle: cleanSubmittedTitle,
+        artistName: cleanSubmittedArtist,
+        genre: resolvedGenre,
         city: artistCity?.trim(),
       });
       savedCoverUrl = aiCover.coverUrl;
     }
 
-    const artistId = getOrCreateArtistId(artistName.trim(), artistCity, genre);
+    const parsedYear =
+      releaseYear && Number.isInteger(Number(releaseYear)) && Number(releaseYear) >= 1950 && Number(releaseYear) <= 2100
+        ? Number(releaseYear)
+        : extractedYear;
+    const explicitFlag = isExplicit ? 1 : 0;
+    const cleanRights = rightsOwner?.trim() || cleanSubmittedArtist;
+    const initialStatus = req.user!.role === 'admin' ? 'approved' : 'pending_review';
+
+    const artistId = getOrCreateArtistId(cleanSubmittedArtist, artistCity, resolvedGenre);
     const ins = db
       .prepare(
         `INSERT INTO tracks (
            artist_id, title, duration_sec, bpm, motif, plays_count,
            cover_image_url, audio_url, low_data_audio_url, audio_size_bytes, low_data_size_bytes,
-           album_name, genre, uploaded_by
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           album_name, genre, uploaded_by, audio_sha256, release_year, is_explicit, rights_owner, status
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         artistId,
-        title.trim(),
+        cleanSubmittedTitle,
         Math.max(30, Math.min(900, Number(resolvedDurationSec || 210))),
-        Math.max(60, Math.min(180, Number(bpm || 108))),
+        Math.max(60, Math.min(180, Number(bpm || extractedBpm || 108))),
         'copperbelt',
         0,
         savedCoverUrl,
@@ -2505,9 +3201,14 @@ app.post('/api/music/tracks', requireAuth, async (req: AuthRequest, res) => {
         savedLowDataUrl,
         resolvedAudioBytes,
         resolvedLowDataBytes,
-        albumName?.trim() || null,
-        genre?.trim() || 'Zed Afro-Pop',
-        req.user!.id
+        albumName?.trim() || extractedAlbum || null,
+        resolvedGenre,
+        req.user!.id,
+        audioSha256?.trim().toLowerCase() || null,
+        parsedYear,
+        explicitFlag,
+        cleanRights,
+        initialStatus
       );
 
     const trackId = Number(ins.lastInsertRowid);
@@ -2528,7 +3229,7 @@ app.post('/api/music/tracks', requireAuth, async (req: AuthRequest, res) => {
       ).run(
         req.user!.id,
         createPlaylistTitle.trim(),
-        `Local artist showcase featuring ${artistName.trim()}`,
+        `Local artist showcase featuring ${cleanSubmittedArtist}`,
         JSON.stringify([trackId]),
         savedCoverUrl
       );
@@ -2538,6 +3239,7 @@ app.post('/api/music/tracks', requireAuth, async (req: AuthRequest, res) => {
     res.json({
       ok: true,
       trackId,
+      status: initialStatus,
       audioUrl: savedAudioUrl,
       lowDataAudioUrl: savedLowDataUrl,
       audioSizeBytes: resolvedAudioBytes,
@@ -2546,6 +3248,148 @@ app.post('/api/music/tracks', requireAuth, async (req: AuthRequest, res) => {
     });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Music upload failed' });
+  }
+});
+
+app.patch('/api/music/tracks/:id', requireAuth, (req: AuthRequest, res) => {
+  try {
+    const trackId = Number(req.params.id);
+    if (!Number.isInteger(trackId) || trackId <= 0) {
+      res.status(400).json({ error: 'Invalid track ID' });
+      return;
+    }
+    const existing = db
+      .prepare(
+        `SELECT t.*, a.name as artist_name, a.city as artist_city, a.genre as artist_genre
+         FROM tracks t JOIN artists a ON a.id = t.artist_id WHERE t.id = ?`
+      )
+      .get(trackId) as
+      | {
+          id: number;
+          artist_id: number;
+          title: string;
+          album_name: string | null;
+          genre: string | null;
+          cover_image_url: string | null;
+          uploaded_by: number | null;
+          release_year: number | null;
+          is_explicit: number | null;
+          rights_owner: string | null;
+          artist_name: string;
+          artist_city: string;
+          artist_genre: string;
+        }
+      | undefined;
+
+    if (!existing) {
+      res.status(404).json({ error: 'Track not found' });
+      return;
+    }
+    if (req.user!.role !== 'admin' && existing.uploaded_by !== req.user!.id) {
+      res.status(403).json({ error: 'Only the track uploader or an admin can update this track' });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      title?: string;
+      artistName?: string;
+      artistCity?: string;
+      albumName?: string | null;
+      genre?: string | null;
+      releaseYear?: number | null;
+      isExplicit?: boolean;
+      rightsOwner?: string | null;
+      coverDataUrl?: string;
+      coverImageUrl?: string | null;
+    };
+
+    const nextTitle = body.title !== undefined ? body.title.trim() : existing.title;
+    const nextArtist = body.artistName !== undefined ? body.artistName.trim() : existing.artist_name;
+    if (!nextTitle || !nextArtist) {
+      res.status(400).json({ error: 'Track title and artist name cannot be empty' });
+      return;
+    }
+    if (isUuidOrHashString(nextTitle)) {
+      res.status(400).json({ error: 'Enter a readable song title instead of a file ID or random hash.' });
+      return;
+    }
+    const nextCity = body.artistCity !== undefined ? (body.artistCity.trim() || 'Lusaka') : existing.artist_city;
+    const nextGenre =
+      body.genre !== undefined ? normalizeCanonicalGenre(body.genre) : existing.genre || existing.artist_genre;
+
+    let nextArtistId = existing.artist_id;
+    if (nextArtist.toLowerCase() !== existing.artist_name.toLowerCase()) {
+      nextArtistId = getOrCreateArtistId(nextArtist, nextCity, nextGenre);
+    } else {
+      db.prepare('UPDATE artists SET city = ?, genre = ? WHERE id = ?').run(nextCity, nextGenre, existing.artist_id);
+    }
+
+    const nextAlbum = body.albumName !== undefined ? (body.albumName ? body.albumName.trim() : null) : existing.album_name;
+    const nextYear =
+      body.releaseYear !== undefined
+        ? body.releaseYear && Number(body.releaseYear) >= 1950 && Number(body.releaseYear) <= 2100
+          ? Math.round(Number(body.releaseYear))
+          : null
+        : existing.release_year;
+    const nextExplicit =
+      body.isExplicit !== undefined ? (body.isExplicit ? 1 : 0) : Number(existing.is_explicit || 0);
+    const nextRights =
+      body.rightsOwner !== undefined ? (body.rightsOwner ? body.rightsOwner.trim() : null) : existing.rights_owner;
+
+    let nextCover = existing.cover_image_url;
+    if (body.coverDataUrl || body.coverImageUrl) {
+      nextCover = resolveMediaUrl(body.coverDataUrl || body.coverImageUrl, 'covers');
+    }
+
+    db.prepare(
+      `UPDATE tracks
+       SET artist_id = ?, title = ?, album_name = ?, genre = ?, release_year = ?, is_explicit = ?, rights_owner = ?, cover_image_url = ?
+       WHERE id = ?`
+    ).run(nextArtistId, nextTitle, nextAlbum, nextGenre, nextYear, nextExplicit, nextRights, nextCover, trackId);
+
+    if (existing.cover_image_url && existing.cover_image_url !== nextCover) {
+      safeDeleteUnreferencedUpload(existing.cover_image_url);
+    }
+
+    checkpointDb(db);
+    const updated = db
+      .prepare(
+        `SELECT t.*, COALESCE(a.name, 'Zambian Artist') as artist_name, COALESCE(a.city, 'Lusaka') as artist_city, a.accent_color
+         FROM tracks t LEFT JOIN artists a ON a.id = t.artist_id WHERE t.id = ?`
+      )
+      .get(trackId);
+    res.json({ ok: true, track: updated });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to update track' });
+  }
+});
+
+app.delete('/api/music/tracks/:id', requireAuth, (req: AuthRequest, res) => {
+  try {
+    const trackId = Number(req.params.id);
+    if (!Number.isInteger(trackId) || trackId <= 0) {
+      res.status(400).json({ error: 'Invalid track ID' });
+      return;
+    }
+    const existing = db.prepare('SELECT id, title, uploaded_by FROM tracks WHERE id = ?').get(trackId) as
+      | { id: number; title: string; uploaded_by: number | null }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Track not found' });
+      return;
+    }
+    if (req.user!.role !== 'admin' && existing.uploaded_by !== req.user!.id) {
+      res.status(403).json({ error: 'Only the track uploader or an admin can delete this track' });
+      return;
+    }
+    const deleted = deleteTracksInDb([trackId]);
+    writeAuditLog(db, req.user!.id, req.user!.role, 'ARTIST_DELETE_TRACK', 'track', trackId, {
+      title: existing.title,
+    });
+    checkpointDb(db);
+    res.json({ ok: true, deletedTrackId: trackId, count: deleted.length });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to delete track' });
   }
 });
 
@@ -2760,9 +3604,21 @@ app.get('/api/brand/dashboard', requireRole('brand', 'admin'), (req: AuthRequest
     )
     .all(...bookingArgs);
 
+  const brandLiveStreams = db
+    .prepare(
+      `SELECT s.*, c.title as campaign_title
+       FROM brand_live_streams s
+       LEFT JOIN campaigns c ON c.id = s.campaign_id
+       ${req.user!.role === 'admin' ? '' : 'WHERE s.brand_user_id = ?'}
+       ORDER BY CASE s.status WHEN 'live' THEN 0 WHEN 'scheduled' THEN 1 WHEN 'paused' THEN 2 WHEN 'draft' THEN 3 ELSE 4 END, s.id DESC`
+    )
+    .all(...args)
+    .map((r) => mapStreamRow(r as Record<string, unknown>, getLiveRoomViewerCount(Number((r as { id: number }).id))));
+
   res.json({
     campaigns: enriched,
     adBookings,
+    liveStreams: brandLiveStreams,
     rateCard: {
       standardRates: STANDARD_SPOT_RATES,
       packages: COMMERCIAL_PACKAGES,
@@ -2972,17 +3828,35 @@ app.get('/api/admin/overview', requireRole('admin'), (_req, res) => {
     SELECT rc.*, u.display_name FROM radio_comments rc JOIN users u ON u.id = rc.user_id ORDER BY rc.id DESC LIMIT 30
   `).all();
   const marketplaceItems = db.prepare('SELECT * FROM marketplace_items ORDER BY id DESC').all();
-  const adverts = db.prepare(`
+  const rawAdminAdverts = db.prepare(`
     SELECT a.*, c.title as campaign_title,
       (SELECT COUNT(*) FROM radio_advert_claims rc WHERE rc.advert_id = a.id) as claims_count
     FROM radio_adverts a
     LEFT JOIN campaigns c ON c.id = a.campaign_id
     ORDER BY a.id DESC
-  `).all();
+  `).all() as Array<Record<string, unknown>>;
+  const adverts = rawAdminAdverts.map((a) => {
+    let galleryImages: string[] = [];
+    let matchedGenres: string[] = [];
+    try {
+      const g = JSON.parse(String(a.gallery_images_json || '[]')) as unknown[];
+      if (Array.isArray(g)) galleryImages = g.map((x) => String(x || '').trim()).filter(Boolean);
+    } catch {}
+    try {
+      const m = JSON.parse(String(a.matched_genres_json || '[]')) as unknown[];
+      if (Array.isArray(m)) matchedGenres = m.map((x) => String(x || '').trim()).filter(Boolean);
+    } catch {}
+    const primary = String(a.image_url || '');
+    return {
+      ...a,
+      gallery_images: Array.from(new Set([primary, ...galleryImages].filter(Boolean))),
+      matched_genres: matchedGenres,
+    };
+  });
 
   const tracks = db.prepare(`
-    SELECT t.*, a.name as artist_name, a.city as artist_city, a.accent_color
-    FROM tracks t JOIN artists a ON a.id = t.artist_id
+    SELECT t.*, COALESCE(a.name, 'Zambian Artist') as artist_name, COALESCE(a.city, 'Lusaka') as artist_city, a.accent_color
+    FROM tracks t LEFT JOIN artists a ON a.id = t.artist_id
     ORDER BY t.id DESC
   `).all();
 
@@ -3058,9 +3932,39 @@ app.get('/api/admin/overview', requireRole('admin'), (_req, res) => {
     )
     .all();
 
+  const liveStreams = listEnrichedLiveStreams(null, true);
+  const brandAccounts = db
+    .prepare(
+      `SELECT id, display_name, email, company_name, company_sector, role
+       FROM users
+       WHERE role IN ('brand', 'admin')
+       ORDER BY CASE WHEN role = 'brand' THEN 0 ELSE 1 END, id ASC`
+    )
+    .all();
+  const liveStreamSettings = {
+    gbuzzPerMin: getSettingNumber(db, 'live_video_gbuzz_per_min', 2),
+    joinBonusGbuzz: getSettingNumber(db, 'live_video_join_bonus_gbuzz', 2),
+    dailyMinutesCap: getSettingNumber(db, 'daily_live_video_minutes_cap', 60),
+    requirePhoneVerified: getSettingNumber(db, 'live_video_require_phone_verified', 0) === 1,
+    youtubeDefaultChannelUrl: getSettingString(db, 'live_video_youtube_default_channel_url', ''),
+    rtmpIngestBase: getSettingString(db, 'live_video_rtmp_ingest_base', 'rtmp://a.rtmp.youtube.com/live2'),
+  };
+
+  const catCtx = getEffectiveCatContext();
   res.json({
     liability: getBackedLiabilitySummary(db),
-    catClock: getCatClockSnapshot(),
+    catClock: catCtx.clockSnapshot,
+    broadcast24h: {
+      packDate: catCtx.packDate,
+      currentCatHour: catCtx.catParts.catHour,
+      shortHourStr: catCtx.catParts.shortHourStr,
+      catHourOverride: catCtx.catHourOverride,
+      verbatimMode: catCtx.verbatimMode,
+      currentHourBlock: catCtx.currentHourBlock,
+      sixtyMinClock: catCtx.sixtyMinClock,
+      verifiedFacts: VERIFIED_DEC_2026_FACTS,
+      hours: catCtx.hours,
+    },
     rateCard: {
       standardRates: STANDARD_SPOT_RATES,
       packages: COMMERCIAL_PACKAGES,
@@ -3076,11 +3980,16 @@ app.get('/api/admin/overview', requireRole('admin'), (_req, res) => {
     marketplaceItems,
     adverts,
     tracks,
+    trackStats: queryAdminTracks(db, { page: 1, limit: 1 }).stats,
     unlinkedAudioCount: findUnlinkedUploadedMusicFiles().length,
     channels,
     guestBookings,
     adBookings,
     studioEpisodes,
+    liveStreams,
+    brandAccounts,
+    liveStreamSettings,
+    musicSchedule: resolveLiveMusicSchedule(db),
     radioPresenters: RADIO_PRESENTERS.map(({ name, voice, tagline }) => ({ name, voice, tagline })),
     radioModeration: {
       shoutouts: pendingShoutouts,
@@ -3089,6 +3998,22 @@ app.get('/api/admin/overview', requireRole('admin'), (_req, res) => {
     },
   });
 });
+
+app.get('/api/admin/tracks', requireRole('admin'), (req: AuthRequest, res) => {
+  try {
+    const q = typeof req.query.q === 'string' ? req.query.q : '';
+    const filter = typeof req.query.filter === 'string' ? req.query.filter : 'all';
+    const sort = typeof req.query.sort === 'string' ? req.query.sort : 'newest';
+    const page = Number(req.query.page || 1);
+    const limit = Number(req.query.limit || 24);
+    const result = queryAdminTracks(db, { q, filter, sort, page, limit });
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to list tracks' });
+  }
+});
+
+app.use('/api/admin/music-schedule', createMusicScheduleRouter(db, requireRole('admin'), checkpointDb, writeAuditLog));
 
 app.post('/api/admin/campaigns/:id/approve', requireRole('admin'), (req: AuthRequest, res) => {
   try {
@@ -3261,7 +4186,8 @@ app.post('/api/admin/radio/generate-show', requireRole('admin'), async (req: Aut
       sponsorName?: string;
       showTitle?: string;
     };
-    const hourSlot = new Date().toISOString().slice(0, 13) + ':00';
+    const catCtx = getEffectiveCatContext();
+    const hourSlot = catCtx.catParts.hourSlotKey;
     const chosenMood = mood?.trim() || getSettingString(db, 'radio_preset_mood', 'Lusaka Evening Groove');
     const trimmedSponsor = sponsorName !== undefined ? sponsorName.trim() : undefined;
     const trimmedShowTitle = showTitle?.trim() || undefined;
@@ -3424,7 +4350,8 @@ app.post('/api/admin/radio/start-music-show', requireRole('admin'), (req: AuthRe
       topicPrompt?: string;
     };
 
-    const hourSlot = new Date().toISOString().slice(0, 13) + ':00';
+    const catCtx = getEffectiveCatContext();
+    const hourSlot = catCtx.catParts.hourSlotKey;
     const trimmedSponsor = sponsorName?.trim() || null;
     const resolvedTitle = showTitle?.trim() || (trimmedSponsor ? `${trimmedSponsor} Live Music Show` : 'Zoin Live Music Mix');
     const resolvedMood = mood?.trim() || (trimmedSponsor ? `${resolvedTitle} — Powered by ${trimmedSponsor}` : 'Lusaka Evening Groove');
@@ -3555,7 +4482,13 @@ app.post('/api/admin/radio/start-music-show', requireRole('admin'), (req: AuthRe
 app.post('/api/admin/tracks/enrich-filenames', requireRole('admin'), async (req: AuthRequest, res) => {
   try {
     const body = req.body as {
-      files?: Array<{ fileName?: string; name?: string; title?: string; artistName?: string } | string>;
+      files?: Array<{
+        fileName?: string;
+        name?: string;
+        title?: string;
+        artistName?: string;
+        embeddedMeta?: EmbeddedMetaHint;
+      } | string>;
       filenames?: string[];
       fileNames?: string[];
     };
@@ -3568,12 +4501,13 @@ app.post('/api/admin/tracks/enrich-filenames', requireRole('admin'), async (req:
     const normalized = rawList
       .map((item) => {
         if (typeof item === 'string') {
-          return { fileName: item, title: undefined, artistName: undefined };
+          return { fileName: item, title: undefined, artistName: undefined, embeddedMeta: undefined };
         }
         return {
           fileName: item.fileName || item.name || '',
           title: item.title,
           artistName: item.artistName,
+          embeddedMeta: item.embeddedMeta,
         };
       })
       .filter((f) => f.fileName && f.fileName.trim().length > 0);
@@ -3584,8 +4518,8 @@ app.post('/api/admin/tracks/enrich-filenames', requireRole('admin'), async (req:
     }
 
     const results = await Promise.all(
-      normalized.slice(0, 50).map(async (f) => {
-        return searchOnlineTrackMetadata(f.fileName, f.title, f.artistName);
+      normalized.slice(0, 100).map(async (f) => {
+        return searchOnlineTrackMetadata(f.fileName, f.title, f.artistName, f.embeddedMeta);
       })
     );
 
@@ -3599,11 +4533,18 @@ app.post('/api/admin/tracks/bulk', requireRole('admin'), async (req: AuthRequest
   try {
     const { tracks: inputTracks } = req.body as {
       tracks?: Array<{
+        fileName?: string;
         title: string;
         artistName: string;
         artistCity?: string;
         genre?: string;
         albumName?: string;
+        releaseYear?: number;
+        isExplicit?: boolean;
+        rightsOwner?: string;
+        audioSha256?: string;
+        allowDuplicate?: boolean;
+        embeddedMeta?: EmbeddedMetaHint;
         durationSec?: number;
         bpm?: number;
         audioDataUrl?: string;
@@ -3625,12 +4566,15 @@ app.post('/api/admin/tracks/bulk', requireRole('admin'), async (req: AuthRequest
       id: number;
       title: string;
       artistName: string;
+      genre: string;
       coverImageUrl: string | null;
       audioUrl: string | null;
       lowDataAudioUrl: string | null;
     }> = [];
+    const skippedDuplicates: Array<{ title: string; artistName: string; duplicateOfId: number }> = [];
 
-    for (const item of inputTracks.slice(0, 50)) {
+    let untitledCounter = 0;
+    for (const item of inputTracks.slice(0, 100)) {
       if (!item.title && !item.audioDataUrl && !item.audioUrl) continue;
 
       let savedAudio = resolveMediaUrl(item.audioDataUrl || item.audioUrl, 'music');
@@ -3638,6 +4582,7 @@ app.post('/api/admin/tracks/bulk', requireRole('admin'), async (req: AuthRequest
       let resolvedDuration = item.durationSec ? Number(item.durationSec) : null;
       let resolvedAudioBytes = item.audioSizeBytes ? Number(item.audioSizeBytes) : null;
       let resolvedLowBytes = item.lowDataSizeBytes ? Number(item.lowDataSizeBytes) : null;
+      let embedded = sanitizeEmbeddedMeta(item.embeddedMeta);
 
       if (savedAudio && savedAudio.startsWith('/uploads/') && !savedLowData) {
         const opt = await optimizeAudioForStreaming(savedAudio, uploadsDir);
@@ -3646,31 +4591,81 @@ app.post('/api/admin/tracks/bulk', requireRole('admin'), async (req: AuthRequest
         if (opt.durationSec) resolvedDuration = opt.durationSec;
         if (opt.optimizedBytes) resolvedAudioBytes = opt.optimizedBytes;
         if (opt.lowDataBytes) resolvedLowBytes = opt.lowDataBytes;
+        const cleanOptEmbedded = sanitizeEmbeddedMeta(opt.embeddedMeta);
+        if (cleanOptEmbedded) embedded = { ...cleanOptEmbedded, ...embedded };
       }
 
-      let cleanTitle = (item.title || '').trim();
-      let cleanArtist = (item.artistName || '').trim();
-      let resolvedGenre = (item.genre || '').trim();
-      let savedCover = resolveMediaUrl(item.coverDataUrl || item.coverImageUrl, 'covers');
-      let resolvedAlbum = item.albumName?.trim() || null;
+      const rawItemTitle = (item.title || '').trim();
+      const rawItemArtist = (item.artistName || '').trim();
+      const cleanFromFile = item.fileName ? cleanTrackFilename(item.fileName) : '';
 
-      // Automatically search online for file/track metadata if genre or title needs enrichment
-      if (!cleanTitle || cleanTitle === 'Untitled Track' || !cleanArtist || cleanArtist === 'Zambian Artist' || !resolvedGenre || resolvedGenre === 'Zed Afro-Pop') {
+      let cleanTitle = !isPlaceholderTrackTitle(rawItemTitle)
+        ? rawItemTitle
+        : embedded?.title || (!isPlaceholderTrackTitle(cleanFromFile) ? cleanFromFile : '');
+      let cleanArtist = !isPlaceholderArtistName(rawItemArtist)
+        ? rawItemArtist
+        : embedded?.artistName || '';
+      let resolvedGenre = (item.genre || embedded?.genre || '').trim();
+      let savedCover = resolveMediaUrl(item.coverDataUrl || item.coverImageUrl || embedded?.coverImageUrl, 'covers');
+      let resolvedAlbum = item.albumName?.trim() || embedded?.albumName?.trim() || null;
+      let resolvedYear = item.releaseYear ?? embedded?.releaseYear ?? null;
+      const resolvedBpm = item.bpm ?? embedded?.bpm ?? 108;
+
+      const needsLookup =
+        isPlaceholderTrackTitle(cleanTitle) ||
+        isPlaceholderArtistName(cleanArtist) ||
+        !resolvedGenre ||
+        resolvedGenre === 'Detecting...';
+
+      if (needsLookup) {
         try {
-          const enriched = await searchOnlineTrackMetadata(cleanTitle || 'audio_track', cleanTitle, cleanArtist);
-          if (!cleanTitle || cleanTitle === 'Untitled Track') cleanTitle = enriched.title;
-          if (!cleanArtist || cleanArtist === 'Zambian Artist') cleanArtist = enriched.artistName;
-          if (!resolvedGenre || resolvedGenre === 'Zed Afro-Pop') resolvedGenre = enriched.genre;
+          const enriched = await searchOnlineTrackMetadata(
+            item.fileName || cleanTitle || 'audio_track',
+            cleanTitle,
+            cleanArtist,
+            embedded,
+            { includeOnlineCover: false }
+          );
+          if (isPlaceholderTrackTitle(cleanTitle) && !isPlaceholderTrackTitle(enriched.title)) {
+            cleanTitle = enriched.title;
+          }
+          if (isPlaceholderArtistName(cleanArtist) && !isPlaceholderArtistName(enriched.artistName)) {
+            cleanArtist = enriched.artistName;
+          }
+          if (!resolvedGenre || resolvedGenre === 'Detecting...') resolvedGenre = enriched.genre;
           if (!resolvedAlbum && enriched.albumName) resolvedAlbum = enriched.albumName;
-          if (!savedCover && enriched.coverImageUrl) savedCover = enriched.coverImageUrl;
+          if (!resolvedYear && enriched.releaseYear) resolvedYear = enriched.releaseYear;
         } catch {
-          if (!resolvedGenre) resolvedGenre = designateZambianGenre(cleanArtist || 'Zambian Artist', cleanTitle || 'Track');
+          if (!resolvedGenre || resolvedGenre === 'Detecting...') {
+            resolvedGenre = designateZambianGenre(cleanArtist || 'Zambian Artist', cleanTitle || 'Track');
+          }
         }
       }
 
-      const finalTitle = cleanTitle || 'Untitled Track';
-      const finalArtist = cleanArtist || 'Zambian Artist';
-      const finalGenre = resolvedGenre || 'Zed Beats';
+      const finalTitle = !isPlaceholderTrackTitle(cleanTitle)
+        ? cleanTitle
+        : extractReadableTrackFallback(item.fileName, ++untitledCounter);
+      const finalArtist = !isPlaceholderArtistName(cleanArtist) ? cleanArtist : 'Zambian Artist';
+      const finalGenre = normalizeCanonicalGenre(resolvedGenre || 'Zed Beats');
+
+      if (!item.allowDuplicate) {
+        const dup = findDuplicateTrack(db, {
+          audioSha256: item.audioSha256 || null,
+          title: finalTitle,
+          artistName: finalArtist,
+        });
+        if (dup) {
+          skippedDuplicates.push({ title: dup.title, artistName: dup.artist_name, duplicateOfId: dup.id });
+          continue;
+        }
+      }
+
+      const validYear =
+        resolvedYear && Number.isInteger(Number(resolvedYear)) && Number(resolvedYear) >= 1950 && Number(resolvedYear) <= 2100
+          ? Number(resolvedYear)
+          : null;
+      const explicitFlag = item.isExplicit ? 1 : 0;
+      const cleanRights = item.rightsOwner?.trim() || finalArtist;
 
       const artistId = getOrCreateArtistId(finalArtist, item.artistCity, finalGenre);
       const ins = db
@@ -3678,14 +4673,14 @@ app.post('/api/admin/tracks/bulk', requireRole('admin'), async (req: AuthRequest
           `INSERT INTO tracks (
              artist_id, title, duration_sec, bpm, motif, plays_count,
              cover_image_url, audio_url, low_data_audio_url, audio_size_bytes, low_data_size_bytes,
-             album_name, genre, uploaded_by
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             album_name, genre, uploaded_by, audio_sha256, release_year, is_explicit, rights_owner, status
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved')`
         )
         .run(
           artistId,
           finalTitle,
           Math.max(30, Math.min(900, Number(resolvedDuration || 210))),
-          Math.max(60, Math.min(180, Number(item.bpm || 108))),
+          Math.max(60, Math.min(180, Number(resolvedBpm || 108))),
           'copperbelt',
           0,
           savedCover,
@@ -3695,16 +4690,31 @@ app.post('/api/admin/tracks/bulk', requireRole('admin'), async (req: AuthRequest
           resolvedLowBytes,
           resolvedAlbum,
           finalGenre,
-          req.user!.id
+          req.user!.id,
+          item.audioSha256?.trim().toLowerCase() || null,
+          validYear,
+          explicitFlag,
+          cleanRights
         );
       createdTracks.push({
         id: Number(ins.lastInsertRowid),
         title: finalTitle,
         artistName: finalArtist,
+        genre: finalGenre,
         coverImageUrl: savedCover,
         audioUrl: savedAudio,
         lowDataAudioUrl: savedLowData,
       });
+    }
+
+    if (createdTracks.length === 0 && skippedDuplicates.length > 0) {
+      const firstDup = skippedDuplicates[0];
+      res.status(409).json({
+        error: `Duplicate track detected: "${firstDup.title}" by ${firstDup.artistName} is already in the catalog.`,
+        duplicate: true,
+        skippedDuplicates,
+      });
+      return;
     }
 
     if (createdTracks.length === 0) {
@@ -3714,10 +4724,11 @@ app.post('/api/admin/tracks/bulk', requireRole('admin'), async (req: AuthRequest
 
     writeAuditLog(db, req.user!.id, 'admin', 'BULK_UPLOAD_TRACKS', 'tracks', String(createdTracks.length), {
       titles: createdTracks.map((t) => t.title),
+      skippedDuplicatesCount: skippedDuplicates.length,
     });
     checkpointDb(db);
 
-    res.json({ ok: true, count: createdTracks.length, createdTracks });
+    res.json({ ok: true, count: createdTracks.length, createdTracks, skippedDuplicates });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Bulk track upload failed' });
   }
@@ -3807,33 +4818,42 @@ app.post('/api/admin/tracks/recover-unlinked', requireRole('admin'), async (req:
       return;
     }
 
-    const artistId = getOrCreateArtistId('Zambian Artist', 'Lusaka', 'Zed Afro-Pop');
     const ins = db.prepare(
       `INSERT INTO tracks (
          artist_id, title, duration_sec, bpm, motif, plays_count,
          cover_image_url, audio_url, low_data_audio_url, audio_size_bytes, low_data_size_bytes,
-         album_name, genre, uploaded_by
-       ) VALUES (?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, NULL, ?, ?)`
+         album_name, genre, uploaded_by, release_year, status
+       ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved')`
     );
 
     const recovered: Array<{ id: number; title: string; audioUrl: string }> = [];
     for (let i = 0; i < groups.length; i += 1) {
       const g = groups[i];
       const filePath = path.join(uploadsDir, g.audioUrl.replace(/^\/uploads\//, ''));
-      const dur = (await probeAudioDurationSec(filePath)) || 210;
-      const title = `Uploaded Track #${i + 1}`;
+      const [dur, rawEmbedded] = await Promise.all([
+        probeAudioDurationSec(filePath),
+        extractEmbeddedAudioMetadata(filePath, uploadsDir),
+      ]);
+      const embedded = sanitizeEmbeddedMeta(rawEmbedded);
+      const artistName = embedded?.artistName || 'Zambian Artist';
+      const genre = normalizeCanonicalGenre(embedded?.genre || designateZambianGenre(artistName, embedded?.title || ''));
+      const artistId = getOrCreateArtistId(artistName, 'Lusaka', genre);
+      const title = embedded?.title || `Recovered Track #${i + 1}`;
       const r = ins.run(
         artistId,
         title,
-        Math.max(30, Math.min(900, dur)),
-        108,
+        Math.max(30, Math.min(900, dur || 210)),
+        embedded?.bpm ? Math.max(60, Math.min(180, embedded.bpm)) : 108,
         'copperbelt',
+        embedded?.coverImageUrl || null,
         g.audioUrl,
         g.lowDataAudioUrl,
         g.audioBytes,
         g.lowDataBytes,
-        'Zed Afro-Pop',
-        req.user!.id
+        embedded?.albumName || null,
+        genre,
+        req.user!.id,
+        embedded?.releaseYear || null
       );
       recovered.push({ id: Number(r.lastInsertRowid), title, audioUrl: g.audioUrl });
     }
@@ -3863,109 +4883,11 @@ const ALLOWED_TRACK_MOTIFS = new Set([
 ]);
 
 function safeDeleteUnreferencedUpload(fileUrl: string | null | undefined): void {
-  if (!fileUrl || !fileUrl.startsWith('/uploads/')) return;
-  const normalizedRel = fileUrl.replace(/^\/uploads\//, '').replace(/\\/g, '/');
-  const uploadsRoot = path.resolve(uploadsDir);
-  const candidate = path.resolve(uploadsRoot, normalizedRel);
-  if (!candidate.startsWith(uploadsRoot + path.sep)) return;
-
-  const refTrack = db
-    .prepare('SELECT id FROM tracks WHERE audio_url = ? OR low_data_audio_url = ? OR cover_image_url = ? LIMIT 1')
-    .get(fileUrl, fileUrl, fileUrl) as { id: number } | undefined;
-  if (refTrack) return;
-
-  const refChannel = db
-    .prepare('SELECT id FROM radio_channels WHERE cover_image_url = ? LIMIT 1')
-    .get(fileUrl) as { id: number } | undefined;
-  if (refChannel) return;
-
-  const refPlaylist = db
-    .prepare('SELECT id FROM playlists WHERE cover_image_url = ? LIMIT 1')
-    .get(fileUrl) as { id: number } | undefined;
-  if (refPlaylist) return;
-
-  const refAdvert = db
-    .prepare('SELECT id FROM radio_adverts WHERE image_url = ? OR audio_url = ? LIMIT 1')
-    .get(fileUrl, fileUrl) as { id: number } | undefined;
-  if (refAdvert) return;
-
-  try {
-    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-      fs.unlinkSync(candidate);
-    }
-  } catch {
-    // Non-fatal filesystem cleanup
-  }
+  safeDeleteUploadCatalog(db, fileUrl, uploadsDir);
 }
 
 function deleteTracksInDb(trackIds: number[]): Array<{ id: number; title: string }> {
-  const uniqueIds = Array.from(new Set(trackIds.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n > 0)));
-  if (uniqueIds.length === 0) return [];
-
-  const placeholders = uniqueIds.map(() => '?').join(',');
-  const targets = db
-    .prepare(`SELECT id, title, audio_url, low_data_audio_url, cover_image_url FROM tracks WHERE id IN (${placeholders})`)
-    .all(...uniqueIds) as Array<{
-    id: number;
-    title: string;
-    audio_url: string | null;
-    low_data_audio_url: string | null;
-    cover_image_url: string | null;
-  }>;
-
-  if (targets.length === 0) return [];
-  const targetIdSet = new Set(targets.map((t) => t.id));
-
-  withTransaction(db, () => {
-    const playlists = db.prepare('SELECT id, track_ids_json FROM playlists').all() as Array<{
-      id: number;
-      track_ids_json: string;
-    }>;
-    for (const pl of playlists) {
-      try {
-        const parsed = JSON.parse(pl.track_ids_json || '[]') as unknown[];
-        if (Array.isArray(parsed)) {
-          const filtered = parsed.filter((tid) => !targetIdSet.has(Number(tid)));
-          if (filtered.length !== parsed.length) {
-            db.prepare('UPDATE playlists SET track_ids_json = ? WHERE id = ?').run(JSON.stringify(filtered), pl.id);
-          }
-        }
-      } catch {
-        // Ignore invalid JSON
-      }
-    }
-
-    const shows = db.prepare('SELECT id, track_ids_json FROM radio_shows').all() as Array<{
-      id: number;
-      track_ids_json: string;
-    }>;
-    for (const sh of shows) {
-      try {
-        const parsed = JSON.parse(sh.track_ids_json || '[]') as unknown[];
-        if (Array.isArray(parsed)) {
-          const filtered = parsed.filter((tid) => !targetIdSet.has(Number(tid)));
-          if (filtered.length !== parsed.length) {
-            db.prepare('UPDATE radio_shows SET track_ids_json = ? WHERE id = ?').run(JSON.stringify(filtered), sh.id);
-          }
-        }
-      } catch {
-        // Ignore invalid JSON
-      }
-    }
-
-    const delStmt = db.prepare('DELETE FROM tracks WHERE id = ?');
-    for (const t of targets) {
-      delStmt.run(t.id);
-    }
-  });
-
-  for (const t of targets) {
-    safeDeleteUnreferencedUpload(t.audio_url);
-    safeDeleteUnreferencedUpload(t.low_data_audio_url);
-    safeDeleteUnreferencedUpload(t.cover_image_url);
-  }
-
-  return targets.map((t) => ({ id: t.id, title: t.title }));
+  return deleteTracksCatalog(db, trackIds, uploadsDir);
 }
 
 app.post('/api/admin/tracks/optimize-low-data', requireRole('admin'), async (req: AuthRequest, res) => {
@@ -4059,6 +4981,10 @@ app.patch('/api/admin/tracks/:id', requireRole('admin'), async (req: AuthRequest
           low_data_size_bytes: number | null;
           album_name: string | null;
           genre: string | null;
+          release_year: number | null;
+          is_explicit: number | null;
+          rights_owner: string | null;
+          status: string | null;
           artist_name: string;
           artist_city: string;
           artist_genre: string;
@@ -4076,6 +5002,10 @@ app.patch('/api/admin/tracks/:id', requireRole('admin'), async (req: AuthRequest
       artistCity?: string;
       albumName?: string | null;
       genre?: string | null;
+      releaseYear?: number | null;
+      isExplicit?: boolean;
+      rightsOwner?: string | null;
+      status?: 'approved' | 'pending_review' | 'archived';
       durationSec?: number;
       bpm?: number;
       motif?: string;
@@ -4096,6 +5026,10 @@ app.patch('/api/admin/tracks/:id', requireRole('admin'), async (req: AuthRequest
       res.status(400).json({ error: 'Track title cannot be empty' });
       return;
     }
+    if (body.title !== undefined && isUuidOrHashString(nextTitle)) {
+      res.status(400).json({ error: 'Enter a readable track title instead of a file ID or random hash' });
+      return;
+    }
 
     const nextArtistName = body.artistName !== undefined ? body.artistName.trim() : existing.artist_name;
     if (!nextArtistName) {
@@ -4104,7 +5038,9 @@ app.patch('/api/admin/tracks/:id', requireRole('admin'), async (req: AuthRequest
     }
 
     const nextGenre =
-      body.genre !== undefined ? (body.genre?.trim() || 'Zed Afro-Pop') : existing.genre || existing.artist_genre;
+      body.genre !== undefined
+        ? normalizeCanonicalGenre(body.genre?.trim() || 'Zed Afro-Pop')
+        : existing.genre || existing.artist_genre;
     const nextCity = body.artistCity !== undefined ? (body.artistCity.trim() || 'Lusaka') : existing.artist_city;
 
     let nextArtistId = existing.artist_id;
@@ -4133,6 +5069,21 @@ app.patch('/api/admin/tracks/:id', requireRole('admin'), async (req: AuthRequest
       body.motif && ALLOWED_TRACK_MOTIFS.has(body.motif.trim().toLowerCase())
         ? body.motif.trim().toLowerCase()
         : existing.motif;
+
+    const nextReleaseYear =
+      body.releaseYear !== undefined
+        ? body.releaseYear && Number(body.releaseYear) >= 1950 && Number(body.releaseYear) <= 2100
+          ? Math.round(Number(body.releaseYear))
+          : null
+        : existing.release_year;
+    const nextIsExplicit =
+      body.isExplicit !== undefined ? (body.isExplicit ? 1 : 0) : Number(existing.is_explicit || 0);
+    const nextRightsOwner =
+      body.rightsOwner !== undefined ? (body.rightsOwner ? body.rightsOwner.trim() : null) : existing.rights_owner;
+    const nextStatus =
+      body.status && (body.status === 'approved' || body.status === 'pending_review' || body.status === 'archived')
+        ? body.status
+        : existing.status || 'approved';
 
     let nextCover = existing.cover_image_url;
     if (body.clearCover) {
@@ -4176,7 +5127,8 @@ app.patch('/api/admin/tracks/:id', requireRole('admin'), async (req: AuthRequest
       `UPDATE tracks
        SET artist_id = ?, title = ?, duration_sec = ?, bpm = ?, motif = ?, plays_count = ?,
            cover_image_url = ?, audio_url = ?, low_data_audio_url = ?,
-           audio_size_bytes = ?, low_data_size_bytes = ?, album_name = ?, genre = ?
+           audio_size_bytes = ?, low_data_size_bytes = ?, album_name = ?, genre = ?,
+           release_year = ?, is_explicit = ?, rights_owner = ?, status = ?
        WHERE id = ?`
     ).run(
       nextArtistId,
@@ -4192,8 +5144,16 @@ app.patch('/api/admin/tracks/:id', requireRole('admin'), async (req: AuthRequest
       nextLowDataBytes,
       nextAlbumName,
       nextGenre,
+      nextReleaseYear,
+      nextIsExplicit,
+      nextRightsOwner,
+      nextStatus,
       trackId
     );
+
+    if (nextStatus !== 'approved') {
+      scrubTrackIdsFromLiveQueuesInTx(db, new Set([trackId]));
+    }
 
     if (existing.cover_image_url && existing.cover_image_url !== nextCover) {
       safeDeleteUnreferencedUpload(existing.cover_image_url);
@@ -4207,8 +5167,8 @@ app.patch('/api/admin/tracks/:id', requireRole('admin'), async (req: AuthRequest
 
     const updatedTrack = db
       .prepare(
-        `SELECT t.*, a.name as artist_name, a.city as artist_city, a.accent_color
-         FROM tracks t JOIN artists a ON a.id = t.artist_id
+        `SELECT t.*, COALESCE(a.name, 'Zambian Artist') as artist_name, COALESCE(a.city, 'Lusaka') as artist_city, a.accent_color
+         FROM tracks t LEFT JOIN artists a ON a.id = t.artist_id
          WHERE t.id = ?`
       )
       .get(trackId);
@@ -4217,6 +5177,7 @@ app.patch('/api/admin/tracks/:id', requireRole('admin'), async (req: AuthRequest
       title: nextTitle,
       artistName: nextArtistName,
       genre: nextGenre,
+      status: nextStatus,
       replacedAudio: existing.audio_url !== nextAudio,
       replacedCover: existing.cover_image_url !== nextCover,
     });
@@ -4231,7 +5192,7 @@ app.patch('/api/admin/tracks/:id', requireRole('admin'), async (req: AuthRequest
 app.post('/api/admin/tracks/bulk-action', requireRole('admin'), async (req: AuthRequest, res) => {
   try {
     const { action, trackIds, genre } = (req.body || {}) as {
-      action?: 'delete' | 'optimize_low_data' | 'update_genre';
+      action?: 'delete' | 'optimize_low_data' | 'update_genre' | 'approve' | 'archive';
       trackIds?: number[];
       genre?: string;
     };
@@ -4254,8 +5215,25 @@ app.post('/api/admin/tracks/bulk-action', requireRole('admin'), async (req: Auth
       return;
     }
 
+    if (action === 'approve' || action === 'archive') {
+      const nextStatus = action === 'approve' ? 'approved' : 'archived';
+      const stmt = db.prepare('UPDATE tracks SET status = ? WHERE id = ?');
+      withTransaction(db, () => {
+        for (const id of ids) stmt.run(nextStatus, id);
+        if (nextStatus === 'archived') {
+          scrubTrackIdsFromLiveQueuesInTx(db, new Set(ids));
+        }
+      });
+      writeAuditLog(db, req.user!.id, 'admin', action === 'approve' ? 'BULK_APPROVE_TRACKS' : 'BULK_ARCHIVE_TRACKS', 'tracks', String(ids.length), {
+        trackIds: ids,
+      });
+      checkpointDb(db);
+      res.json({ ok: true, action, status: nextStatus, count: ids.length });
+      return;
+    }
+
     if (action === 'update_genre') {
-      const cleanGenre = (genre || '').trim();
+      const cleanGenre = normalizeCanonicalGenre(genre);
       if (!cleanGenre) {
         res.status(400).json({ error: 'Genre is required for bulk genre update' });
         return;
@@ -4454,81 +5432,327 @@ app.post('/api/admin/radio/moderate', requireRole('admin'), (req: AuthRequest, r
   res.json({ ok: true });
 });
 
+async function publishAdvertRecord(params: {
+  actorUserId: number;
+  campaignId?: number | null;
+  brandName: string;
+  title: string;
+  body: string;
+  imageUrl?: string;
+  galleryImageUrls?: string[];
+  matchedGenres?: string[];
+  musicCorrelationNote?: string;
+  voiceoverScript?: string;
+  synthesizeAudio?: boolean;
+  claimCode?: string;
+  juzzupReward?: number;
+  sourceUrls?: Array<{ title: string; uri: string }>;
+  aiPrompt?: string;
+}) {
+  const rawGallery = Array.isArray(params.galleryImageUrls)
+    ? params.galleryImageUrls.map((u) => String(u || '').trim()).filter(Boolean)
+    : [];
+  const primaryRaw = (params.imageUrl || rawGallery[0] || '').trim();
+
+  if (!params.brandName?.trim() || !params.title?.trim() || !params.body?.trim() || !primaryRaw) {
+    throw new Error('Brand name, title, body, and at least one advert image are required');
+  }
+
+  const sanitizedGallery = Array.from(new Set([primaryRaw, ...rawGallery]))
+    .map((u) => resolveMediaUrl(u, 'adverts'))
+    .filter((u): u is string => Boolean(u))
+    .slice(0, 8);
+  const sanitizedUrl = sanitizedGallery[0];
+  if (!sanitizedUrl) {
+    throw new Error('Valid advert image is required');
+  }
+
+  const cleanGenres = Array.isArray(params.matchedGenres)
+    ? Array.from(
+        new Set(
+          params.matchedGenres
+            .map((g) => String(g || '').trim())
+            .filter((g) => g && g.toLowerCase() !== 'all genres')
+            .map((g) => normalizeCanonicalGenre(g))
+        )
+      )
+    : [];
+
+  const codeClean = params.claimCode?.trim()
+    ? params.claimCode.trim().replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 16)
+    : null;
+
+  let generatedAudioUrl: string | null = null;
+  let generatedDurationSec = 30;
+  if (params.synthesizeAudio) {
+    try {
+      const spot = await generateAiAdSpotWithGemini({
+        brandName: params.brandName.trim(),
+        title: params.title.trim(),
+        scriptPrompt:
+          params.voiceoverScript?.trim() ||
+          `${params.body.trim()} ${params.musicCorrelationNote?.trim() || ''}`.trim(),
+        durationSec: 30,
+        voiceStyle: 'energetic',
+        bedPreset: 'afropop',
+        autoDuck: true,
+        addSweeper: true,
+        claimCode: codeClean,
+      });
+      generatedAudioUrl = spot.audioUrl;
+      generatedDurationSec = spot.durationSec;
+    } catch {
+      // Do not fail advert image creation if optional TTS audio synthesis hits transient quota limits
+      generatedAudioUrl = null;
+    }
+  }
+
+  const targetCampaignId = params.campaignId
+    ? Number(params.campaignId)
+    : ((db.prepare(`SELECT id FROM campaigns WHERE status = 'active' ORDER BY id ASC LIMIT 1`).get() as
+        | { id: number }
+        | undefined)?.id ?? null);
+
+  const ins = db
+    .prepare(
+      `
+      INSERT INTO radio_adverts (
+        campaign_id, brand_name, title, body, image_url, audio_url, duration_sec,
+        claim_code, juzzup_reward, source_urls_json, gallery_images_json,
+        matched_genres_json, music_correlation_note, ai_prompt, is_active, created_by
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+    `
+    )
+    .run(
+      targetCampaignId,
+      params.brandName.trim(),
+      params.title.trim(),
+      params.body.trim(),
+      sanitizedUrl,
+      generatedAudioUrl,
+      generatedDurationSec,
+      codeClean,
+      Math.max(1, Number(params.juzzupReward || 1)),
+      JSON.stringify(params.sourceUrls || []),
+      JSON.stringify(sanitizedGallery),
+      JSON.stringify(cleanGenres),
+      params.musicCorrelationNote?.trim() || null,
+      params.aiPrompt || null,
+      params.actorUserId
+    );
+
+  const advertId = Number(ins.lastInsertRowid);
+  checkpointDb(db);
+  writeAuditLog(db, params.actorUserId, 'admin', 'CREATE_RADIO_ADVERT', 'radio_advert', advertId, {
+    brandName: params.brandName,
+    title: params.title,
+    claimCode: codeClean,
+    imagesCount: sanitizedGallery.length,
+    matchedGenres: cleanGenres,
+    hasAudioSpot: Boolean(generatedAudioUrl),
+  });
+
+  return {
+    advertId,
+    imageUrl: sanitizedUrl,
+    galleryImageUrls: sanitizedGallery,
+    audioUrl: generatedAudioUrl,
+  };
+}
+
 app.post('/api/admin/adverts/ai-draft', requireRole('admin'), async (req: AuthRequest, res) => {
   try {
-    const { topic, brandName, claimCode } = req.body as {
+    const {
+      topic,
+      brandName,
+      claimCode,
+      imageUrls,
+      targetGenres,
+      autoCreate,
+      campaignId,
+      juzzupReward,
+      synthesizeAudio,
+    } = req.body as {
       topic?: string;
       brandName?: string;
       claimCode?: string;
+      imageUrls?: string[];
+      targetGenres?: string[];
+      autoCreate?: boolean;
+      campaignId?: number | null;
+      juzzupReward?: number;
+      synthesizeAudio?: boolean;
     };
-    if (!topic || !topic.trim()) {
-      res.status(400).json({ error: 'Enter a product, brand, or campaign topic for the AI to research online' });
+    const cleanImageUrls = Array.isArray(imageUrls)
+      ? imageUrls.map((u) => String(u || '').trim()).filter(Boolean).slice(0, 8)
+      : [];
+    const cleanGenres = Array.isArray(targetGenres)
+      ? targetGenres.map((g) => normalizeCanonicalGenre(String(g || ''))).filter(Boolean)
+      : [];
+
+    if (!topic?.trim() && cleanImageUrls.length === 0) {
+      res.status(400).json({ error: 'Upload at least one brand image or enter a product/brand topic for AI to research online' });
       return;
     }
-    const draft = await generateRadioAdvertWithGemini({
-      topic: topic.trim(),
+    const drafts = await generateRadioAdvertsForImagesWithGemini({
+      topic: topic?.trim() || undefined,
       brandName: brandName?.trim() || undefined,
       claimCode: claimCode?.trim() || undefined,
+      imageUrls: cleanImageUrls,
+      targetGenres: cleanGenres,
     });
-    res.json({ ok: true, draft });
+
+    if (autoCreate) {
+      const createdAdverts = [];
+      for (const draft of drafts) {
+        const published = await publishAdvertRecord({
+          actorUserId: req.user!.id,
+          campaignId,
+          brandName: draft.brandName,
+          title: draft.title,
+          body: draft.body,
+          imageUrl: draft.imageUrl,
+          galleryImageUrls: draft.galleryImageUrls,
+          matchedGenres: draft.matchedGenres,
+          musicCorrelationNote: draft.musicCorrelationNote,
+          voiceoverScript: draft.voiceoverScript,
+          synthesizeAudio: Boolean(synthesizeAudio),
+          claimCode: draft.suggestedCode,
+          juzzupReward: juzzupReward ?? 1,
+          sourceUrls: draft.sourceUrls,
+          aiPrompt: draft.imagePrompt,
+        });
+        createdAdverts.push({ ...published, draft });
+      }
+      const first = createdAdverts[0];
+      res.json({
+        ok: true,
+        draft: drafts[0],
+        drafts,
+        created: true,
+        createdCount: createdAdverts.length,
+        advertId: first?.advertId,
+        advertIds: createdAdverts.map((c) => c.advertId),
+        imageUrl: first?.imageUrl,
+        galleryImageUrls: first?.galleryImageUrls,
+        audioUrl: first?.audioUrl,
+        createdAdverts,
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      draft: drafts[0],
+      drafts,
+      created: false,
+      createdCount: 0,
+    });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'AI advert generation failed' });
   }
 });
 
-app.post('/api/admin/adverts', requireRole('admin'), (req: AuthRequest, res) => {
+app.post('/api/admin/adverts/batch', requireRole('admin'), async (req: AuthRequest, res) => {
   try {
-    const { campaignId, brandName, title, body, imageUrl, claimCode, juzzupReward, sourceUrls, aiPrompt } = req.body as {
+    const items = (req.body as { adverts?: Array<Record<string, unknown>> }).adverts;
+    if (!Array.isArray(items) || items.length === 0) {
+      res.status(400).json({ error: 'At least one advert item is required' });
+      return;
+    }
+    const createdAdverts = [];
+    for (const item of items.slice(0, 12)) {
+      const published = await publishAdvertRecord({
+        actorUserId: req.user!.id,
+        campaignId: item.campaignId ? Number(item.campaignId) : null,
+        brandName: String(item.brandName || ''),
+        title: String(item.title || ''),
+        body: String(item.body || ''),
+        imageUrl: typeof item.imageUrl === 'string' ? item.imageUrl : undefined,
+        galleryImageUrls: Array.isArray(item.galleryImageUrls)
+          ? item.galleryImageUrls.map((u) => String(u || ''))
+          : undefined,
+        matchedGenres: Array.isArray(item.matchedGenres)
+          ? item.matchedGenres.map((g) => String(g || ''))
+          : undefined,
+        musicCorrelationNote:
+          typeof item.musicCorrelationNote === 'string' ? item.musicCorrelationNote : undefined,
+        voiceoverScript: typeof item.voiceoverScript === 'string' ? item.voiceoverScript : undefined,
+        synthesizeAudio: Boolean(item.synthesizeAudio),
+        claimCode: typeof item.claimCode === 'string' ? item.claimCode : undefined,
+        juzzupReward: Number(item.juzzupReward || 1),
+        sourceUrls: Array.isArray(item.sourceUrls)
+          ? (item.sourceUrls as Array<{ title: string; uri: string }>)
+          : undefined,
+        aiPrompt: typeof item.aiPrompt === 'string' ? item.aiPrompt : undefined,
+      });
+      createdAdverts.push(published);
+    }
+    res.json({
+      ok: true,
+      createdCount: createdAdverts.length,
+      advertIds: createdAdverts.map((c) => c.advertId),
+      createdAdverts,
+    });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Batch advert publish failed' });
+  }
+});
+
+app.post('/api/admin/adverts', requireRole('admin'), async (req: AuthRequest, res) => {
+  try {
+    const {
+      campaignId,
+      brandName,
+      title,
+      body,
+      imageUrl,
+      galleryImageUrls,
+      matchedGenres,
+      musicCorrelationNote,
+      voiceoverScript,
+      synthesizeAudio,
+      claimCode,
+      juzzupReward,
+      sourceUrls,
+      aiPrompt,
+    } = req.body as {
       campaignId?: number | null;
       brandName?: string;
       title?: string;
       body?: string;
       imageUrl?: string;
+      galleryImageUrls?: string[];
+      matchedGenres?: string[];
+      musicCorrelationNote?: string;
+      voiceoverScript?: string;
+      synthesizeAudio?: boolean;
       claimCode?: string;
       juzzupReward?: number;
       sourceUrls?: Array<{ title: string; uri: string }>;
       aiPrompt?: string;
     };
 
-    if (!brandName?.trim() || !title?.trim() || !body?.trim() || !imageUrl?.trim()) {
-      res.status(400).json({ error: 'Brand name, title, body, and advert image URL are required' });
-      return;
-    }
-
-    const sanitizedUrl = imageUrl.trim();
-    if (!sanitizedUrl.startsWith('/') && !sanitizedUrl.startsWith('https://') && !sanitizedUrl.startsWith('data:image/')) {
-      res.status(400).json({ error: 'Advert image must be a generated local path, https URL, or image data URL' });
-      return;
-    }
-
-    const codeClean = claimCode?.trim()
-      ? claimCode.trim().replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 16)
-      : null;
-
-    const ins = db.prepare(`
-      INSERT INTO radio_adverts (campaign_id, brand_name, title, body, image_url, claim_code, juzzup_reward, source_urls_json, ai_prompt, is_active, created_by)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-    `).run(
-      campaignId ? Number(campaignId) : null,
-      brandName.trim(),
-      title.trim(),
-      body.trim(),
-      sanitizedUrl,
-      codeClean,
-      Math.max(1, Number(juzzupReward || 1)),
-      JSON.stringify(sourceUrls || []),
-      aiPrompt || null,
-      req.user!.id
-    );
-
-    const advertId = Number(ins.lastInsertRowid);
-    writeAuditLog(db, req.user!.id, 'admin', 'CREATE_RADIO_ADVERT', 'radio_advert', advertId, {
-      brandName,
-      title,
-      claimCode: codeClean,
+    const published = await publishAdvertRecord({
+      actorUserId: req.user!.id,
+      campaignId,
+      brandName: brandName || '',
+      title: title || '',
+      body: body || '',
+      imageUrl,
+      galleryImageUrls,
+      matchedGenres,
+      musicCorrelationNote,
+      voiceoverScript,
+      synthesizeAudio,
+      claimCode,
+      juzzupReward,
+      sourceUrls,
+      aiPrompt,
     });
 
-    res.json({ ok: true, advertId });
+    res.json({ ok: true, ...published });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to publish advert' });
   }
@@ -4538,6 +5762,7 @@ app.patch('/api/admin/adverts/:id', requireRole('admin'), (req: AuthRequest, res
   const id = Number(req.params.id);
   const { isActive } = req.body as { isActive?: boolean };
   db.prepare('UPDATE radio_adverts SET is_active = ? WHERE id = ?').run(isActive ? 1 : 0, id);
+  checkpointDb(db);
   writeAuditLog(db, req.user!.id, 'admin', 'TOGGLE_RADIO_ADVERT', 'radio_advert', id, { isActive: Boolean(isActive) });
   res.json({ ok: true });
 });
@@ -4545,15 +5770,23 @@ app.patch('/api/admin/adverts/:id', requireRole('admin'), (req: AuthRequest, res
 app.delete('/api/admin/adverts/:id', requireRole('admin'), (req: AuthRequest, res) => {
   const id = Number(req.params.id);
   const existing = db
-    .prepare('SELECT id, title, image_url, audio_url FROM radio_adverts WHERE id = ?')
-    .get(id) as { id: number; title: string; image_url: string; audio_url: string | null } | undefined;
+    .prepare('SELECT id, title, image_url, audio_url, gallery_images_json FROM radio_adverts WHERE id = ?')
+    .get(id) as { id: number; title: string; image_url: string; audio_url: string | null; gallery_images_json?: string | null } | undefined;
   if (!existing) {
     res.status(404).json({ error: 'Advert not found' });
     return;
   }
+  let galleryUrls: string[] = [];
+  try {
+    const parsed = JSON.parse(existing.gallery_images_json || '[]') as unknown[];
+    if (Array.isArray(parsed)) galleryUrls = parsed.map((u) => String(u || '').trim()).filter(Boolean);
+  } catch {}
   db.prepare('DELETE FROM radio_adverts WHERE id = ?').run(id);
-  safeDeleteUnreferencedUpload(existing.image_url);
+  for (const url of new Set([existing.image_url, ...galleryUrls])) {
+    safeDeleteUnreferencedUpload(url);
+  }
   safeDeleteUnreferencedUpload(existing.audio_url);
+  checkpointDb(db);
   writeAuditLog(db, req.user!.id, 'admin', 'DELETE_RADIO_ADVERT', 'radio_advert', id, { title: existing.title });
   res.json({ ok: true });
 });
@@ -4843,7 +6076,7 @@ app.patch('/api/admin/radio/channels/:id', requireRole('admin'), (req: AuthReque
       body.dualHost !== undefined ||
       body.languageFocus !== undefined
     ) {
-      const hourSlot = new Date().toISOString().slice(0, 13) + ':00';
+      const hourSlot = getEffectiveCatContext().catParts.hourSlotKey;
       db.prepare('DELETE FROM radio_channel_episodes WHERE channel_id = ? AND (hour_slot = ? OR hour_slot LIKE ?)').run(
         channelId,
         hourSlot,
@@ -4947,7 +6180,7 @@ app.post('/api/admin/radio/channels/:id/topics', requireRole('admin'), async (re
         req.user!.id
       );
 
-    const currentHourSlot = new Date().toISOString().slice(0, 13) + ':00';
+    const currentHourSlot = getEffectiveCatContext().catParts.hourSlotKey;
     db.prepare('DELETE FROM radio_channel_episodes WHERE channel_id = ? AND (hour_slot = ? OR hour_slot LIKE ?)').run(
       channelId,
       currentHourSlot,
@@ -5036,7 +6269,7 @@ app.patch('/api/admin/radio/topics/:topicId', requireRole('admin'), (req: AuthRe
       topicId
     );
 
-    const currentHourSlot = new Date().toISOString().slice(0, 13) + ':00';
+    const currentHourSlot = getEffectiveCatContext().catParts.hourSlotKey;
     db.prepare('DELETE FROM radio_channel_episodes WHERE channel_id = ? AND (hour_slot = ? OR hour_slot LIKE ?)').run(
       existing.channel_id,
       currentHourSlot,
@@ -5062,7 +6295,7 @@ app.delete('/api/admin/radio/topics/:topicId', requireRole('admin'), (req: AuthR
       return;
     }
     db.prepare('DELETE FROM radio_channel_topics WHERE id = ?').run(topicId);
-    const currentHourSlot = new Date().toISOString().slice(0, 13) + ':00';
+    const currentHourSlot = getEffectiveCatContext().catParts.hourSlotKey;
     db.prepare('DELETE FROM radio_channel_episodes WHERE channel_id = ? AND (hour_slot = ? OR hour_slot LIKE ?)').run(
       existing.channel_id,
       currentHourSlot,
@@ -5158,7 +6391,7 @@ app.post('/api/admin/broadcast/inject-topic', requireRole('admin'), async (req: 
       db.prepare('UPDATE radio_channels SET language_focus = ? WHERE id = ?').run(languageFocus.trim(), chId);
     }
 
-    const currentHourSlot = new Date().toISOString().slice(0, 13) + ':00';
+    const currentHourSlot = getEffectiveCatContext().catParts.hourSlotKey;
     const cleanMode =
       interactionMode === 'ai_dual' || interactionMode === 'ai_live_interview' ? interactionMode : null;
     const minOrderRow = db
@@ -5260,9 +6493,18 @@ app.get('/api/admin/studio/episode/:episodeId', requireRole('admin'), (req, res)
       scriptText: String(ep.script_text || ''),
       part2ScriptText: String(ep.part2_script_text || ''),
       commercialScriptText: String(ep.commercial_script_text || ''),
-      audioBase64: ep.audio_base64 ? String(ep.audio_base64) : null,
-      part2AudioBase64: ep.part2_audio_base64 ? String(ep.part2_audio_base64) : null,
-      commercialAudioBase64: ep.commercial_audio_base64 ? String(ep.commercial_audio_base64) : null,
+      audioBase64: readGeneratedAudioBase64(
+        ep.audio_url ? String(ep.audio_url) : null,
+        ep.audio_base64 ? String(ep.audio_base64) : null
+      ),
+      part2AudioBase64: readGeneratedAudioBase64(
+        ep.part2_audio_url ? String(ep.part2_audio_url) : null,
+        ep.part2_audio_base64 ? String(ep.part2_audio_base64) : null
+      ),
+      commercialAudioBase64: readGeneratedAudioBase64(
+        ep.commercial_audio_url ? String(ep.commercial_audio_url) : null,
+        ep.commercial_audio_base64 ? String(ep.commercial_audio_base64) : null
+      ),
     },
   });
 });
@@ -5317,22 +6559,23 @@ app.post('/api/admin/studio/resynthesize-segment', requireRole('admin'), async (
       applyPhoneticDictionary: applyPhoneticDictionary !== false,
     });
 
+    const savedUrl = saveGeneratedWavFile(synth.audioBase64, 'episodes', `ep_${epId}_${seg}`);
     if (seg === 'part1') {
-      db.prepare('UPDATE radio_channel_episodes SET script_text = ?, audio_base64 = ? WHERE id = ?').run(
+      db.prepare('UPDATE radio_channel_episodes SET script_text = ?, audio_url = ?, audio_base64 = NULL WHERE id = ?').run(
         scriptText.trim(),
-        synth.audioBase64,
+        savedUrl,
         epId
       );
     } else if (seg === 'part2') {
-      db.prepare('UPDATE radio_channel_episodes SET part2_script_text = ?, part2_audio_base64 = ? WHERE id = ?').run(
+      db.prepare('UPDATE radio_channel_episodes SET part2_script_text = ?, part2_audio_url = ?, part2_audio_base64 = NULL WHERE id = ?').run(
         scriptText.trim(),
-        synth.audioBase64,
+        savedUrl,
         epId
       );
     } else {
-      db.prepare('UPDATE radio_channel_episodes SET commercial_script_text = ?, commercial_audio_base64 = ? WHERE id = ?').run(
+      db.prepare('UPDATE radio_channel_episodes SET commercial_script_text = ?, commercial_audio_url = ?, commercial_audio_base64 = NULL WHERE id = ?').run(
         scriptText.trim(),
-        synth.audioBase64,
+        savedUrl,
         epId
       );
     }
@@ -5368,18 +6611,21 @@ app.post('/api/admin/studio/trim-audio', requireRole('admin'), (req: AuthRequest
 
     const epId = Number(episodeId);
     const seg = segment === 'commercial' || segment === 'part2' ? segment : 'part1';
+    const colUrl =
+      seg === 'commercial' ? 'commercial_audio_url' : seg === 'part2' ? 'part2_audio_url' : 'audio_url';
     const colAudio =
       seg === 'commercial' ? 'commercial_audio_base64' : seg === 'part2' ? 'part2_audio_base64' : 'audio_base64';
     const row = db
-      .prepare(`SELECT ${colAudio} as audio_data FROM radio_channel_episodes WHERE id = ?`)
-      .get(epId) as { audio_data: string | null } | undefined;
+      .prepare(`SELECT ${colUrl} as audio_url, ${colAudio} as audio_data FROM radio_channel_episodes WHERE id = ?`)
+      .get(epId) as { audio_url: string | null; audio_data: string | null } | undefined;
 
-    if (!row || !row.audio_data) {
+    const existingBase64 = row ? readGeneratedAudioBase64(row.audio_url, row.audio_data) : null;
+    if (!existingBase64) {
       res.status(404).json({ error: 'No WAV audio available for this segment yet' });
       return;
     }
 
-    const trimmed = trimWavAudioBase64(row.audio_data, Number(startSec || 0), endSec !== undefined ? Number(endSec) : null);
+    const trimmed = trimWavAudioBase64(existingBase64, Number(startSec || 0), endSec !== undefined ? Number(endSec) : null);
     let finalBase64 = trimmed.audioBase64;
     let finalDuration = trimmed.durationSec;
 
@@ -5394,7 +6640,8 @@ app.post('/api/admin/studio/trim-audio', requireRole('admin'), (req: AuthRequest
       finalDuration = mixed.durationSec;
     }
 
-    db.prepare(`UPDATE radio_channel_episodes SET ${colAudio} = ? WHERE id = ?`).run(finalBase64, epId);
+    const savedUrl = saveGeneratedWavFile(finalBase64, 'episodes', `ep_${epId}_${seg}_trim`);
+    db.prepare(`UPDATE radio_channel_episodes SET ${colUrl} = ?, ${colAudio} = NULL WHERE id = ?`).run(savedUrl, epId);
     writeAuditLog(db, req.user!.id, 'admin', 'STUDIO_TRIM_MIX_AUDIO', 'radio_channel_episode', epId, {
       segment: seg,
       startSec: Number(startSec || 0),
@@ -5702,6 +6949,411 @@ app.patch('/api/admin/ad-bookings/:id', requireRole('admin'), (req: AuthRequest,
   res.json({ ok: true });
 });
 
+app.get('/api/admin/broadcast/24h-schedule', requireRole('admin'), (_req, res) => {
+  const ctx = getEffectiveCatContext();
+  const channels = db
+    .prepare(`SELECT id, slug, name, category, format FROM radio_channels ORDER BY sort_order ASC, id ASC`)
+    .all();
+  res.json({
+    ok: true,
+    packDate: ctx.packDate,
+    currentCatHour: ctx.catParts.catHour,
+    catHourOverride: ctx.catHourOverride,
+    verbatimMode: ctx.verbatimMode,
+    currentHourBlock: ctx.currentHourBlock,
+    sixtyMinClock: ctx.sixtyMinClock,
+    verifiedFacts: VERIFIED_DEC_2026_FACTS,
+    hours: ctx.hours,
+    channels,
+  });
+});
+
+app.patch('/api/admin/broadcast/24h-schedule/:hourIndex', requireRole('admin'), (req: AuthRequest, res) => {
+  try {
+    const hourIndex = Number(req.params.hourIndex);
+    if (!Number.isInteger(hourIndex) || hourIndex < 0 || hourIndex > 23) {
+      res.status(400).json({ error: 'Hour index must be between 0 and 23 CAT' });
+      return;
+    }
+
+    const existing = db
+      .prepare(`SELECT * FROM radio_24h_schedule WHERE hour_index = ?`)
+      .get(hourIndex) as Record<string, unknown> | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Hourly schedule slot not found' });
+      return;
+    }
+
+    const body = req.body as Partial<HourlyBroadcastScriptBlock>;
+    const nextChannelSlug =
+      typeof body.channelSlug === 'string' && body.channelSlug.trim()
+        ? body.channelSlug.trim()
+        : String(existing.channel_slug);
+    const nextHost1 =
+      typeof body.hostOneName === 'string' && body.hostOneName.trim()
+        ? body.hostOneName.trim()
+        : String(existing.host_one_name);
+    const nextHost2 =
+      body.hostTwoName !== undefined
+        ? body.hostTwoName && body.hostTwoName.trim()
+          ? body.hostTwoName.trim()
+          : null
+        : (existing.host_two_name as string | null);
+    const nextVoiceTrack =
+      body.isVoiceTrack !== undefined ? (body.isVoiceTrack ? 1 : 0) : Number(existing.is_voice_track);
+    const nextHostsLabel =
+      typeof body.hostsLabel === 'string' && body.hostsLabel.trim()
+        ? body.hostsLabel.trim()
+        : nextVoiceTrack === 1
+        ? nextHost2
+          ? `${nextHost1} (Voice-Track) & ${nextHost2} (Voice-Track)`
+          : `${nextHost1} (Voice-Track)`
+        : nextHost2
+        ? `${nextHost1} & ${nextHost2}`
+        : nextHost1;
+    const nextMode =
+      body.interactionMode === 'ai_live_interview' || body.interactionMode === 'ai_dual'
+        ? body.interactionMode
+        : String(existing.interaction_mode);
+    const nextFactsJson =
+      Array.isArray(body.verifiedFactRefs)
+        ? JSON.stringify(body.verifiedFactRefs.map((x) => String(x)))
+        : String(existing.verified_facts_json || '[]');
+
+    db.prepare(`
+      UPDATE radio_24h_schedule
+      SET channel_slug = ?, show_title = ?, hosts_label = ?, host_one_name = ?, host_two_name = ?,
+          is_voice_track = ?, interaction_mode = ?, language_focus = ?,
+          segment1_script = ?, segment2_script = ?, segment3_script = ?, segment4_script = ?,
+          pod_a = ?, pod_b = ?, pod_c = ?, verified_facts_json = ?,
+          use_verbatim = ?, is_active = ?, updated_at = datetime('now')
+      WHERE hour_index = ?
+    `).run(
+      nextChannelSlug,
+      body.showTitle !== undefined ? body.showTitle.trim() : String(existing.show_title),
+      nextHostsLabel,
+      nextHost1,
+      nextHost2,
+      nextVoiceTrack,
+      nextMode,
+      body.languageFocus !== undefined ? body.languageFocus.trim() : String(existing.language_focus),
+      body.segment1Script !== undefined ? body.segment1Script.trim() : String(existing.segment1_script),
+      body.segment2Script !== undefined ? body.segment2Script.trim() : String(existing.segment2_script),
+      body.segment3Script !== undefined ? body.segment3Script.trim() : String(existing.segment3_script),
+      body.segment4Script !== undefined ? body.segment4Script.trim() : String(existing.segment4_script),
+      body.podA !== undefined ? body.podA.trim() : String(existing.pod_a),
+      body.podB !== undefined ? body.podB.trim() : String(existing.pod_b),
+      body.podC !== undefined ? body.podC.trim() : String(existing.pod_c),
+      nextFactsJson,
+      body.useVerbatim !== undefined ? (body.useVerbatim ? 1 : 0) : Number(existing.use_verbatim),
+      body.isActive !== undefined ? (body.isActive ? 1 : 0) : Number(existing.is_active),
+      hourIndex
+    );
+
+    // Clear cached episode / show audio for this CAT hour so next playback picks up updated scripts
+    const hourParts = getLusakaCatParts(new Date(), hourIndex);
+    const targetCh = db
+      .prepare(`SELECT id FROM radio_channels WHERE slug = ?`)
+      .get(nextChannelSlug) as { id: number } | undefined;
+    if (targetCh) {
+      db.prepare(`DELETE FROM radio_channel_episodes WHERE channel_id = ? AND (hour_slot = ? OR hour_slot LIKE ?)`).run(
+        targetCh.id,
+        hourParts.hourSlotKey,
+        `${hourParts.hourSlotKey}#%`
+      );
+    }
+    if (nextChannelSlug === 'zoin-music') {
+      db.prepare(`DELETE FROM radio_shows WHERE hour_slot = ?`).run(hourParts.hourSlotKey);
+    }
+
+    checkpointDb(db);
+    writeAuditLog(db, req.user!.id, 'admin', 'UPDATE_24H_BROADCAST_HOUR', 'radio_24h_schedule', hourIndex, {
+      channelSlug: nextChannelSlug,
+      showTitle: body.showTitle ?? existing.show_title,
+      useVerbatim: body.useVerbatim ?? Number(existing.use_verbatim) === 1,
+    });
+
+    const updated = get24HourScheduleRows(db).find((r) => r.hourIndex === hourIndex);
+    res.json({ ok: true, hour: updated });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to update hourly schedule' });
+  }
+});
+
+app.post('/api/admin/broadcast/24h-schedule/:hourIndex/synthesize', requireRole('admin'), async (req: AuthRequest, res) => {
+  try {
+    const hourIndex = Number(req.params.hourIndex);
+    if (!Number.isInteger(hourIndex) || hourIndex < 0 || hourIndex > 23) {
+      res.status(400).json({ error: 'Hour index must be between 0 and 23 CAT' });
+      return;
+    }
+
+    const row = get24HourScheduleRows(db).find((h) => h.hourIndex === hourIndex);
+    if (!row) {
+      res.status(404).json({ error: 'Schedule hour not found' });
+      return;
+    }
+
+    const ch = db
+      .prepare(`SELECT id, slug, name, sponsor_name FROM radio_channels WHERE slug = ? LIMIT 1`)
+      .get(row.channelSlug) as { id: number; slug: string; name: string; sponsor_name: string | null } | undefined;
+    if (!ch) {
+      res.status(404).json({ error: `Target channel "${row.channelSlug}" not found` });
+      return;
+    }
+
+    const hourParts = getLusakaCatParts(new Date(), hourIndex);
+    const composed = composeFullPodcastScriptsFromHourBlock(row);
+
+    if (ch.slug === 'zoin-music') {
+      const bulletins = db.prepare(`SELECT headline, body FROM news_bulletins ORDER BY id DESC LIMIT 2`).all() as Array<{
+        headline: string;
+        body: string;
+      }>;
+      const shoutouts = db.prepare(`SELECT message FROM radio_shoutouts WHERE status = 'approved' ORDER BY id DESC LIMIT 3`).all() as Array<{
+        message: string;
+      }>;
+      const tracks = db
+        .prepare(`SELECT t.id, t.title, a.name as artist_name FROM tracks t JOIN artists a ON a.id = t.artist_id ORDER BY RANDOM() LIMIT 6`)
+        .all() as Array<{ id: number; title: string; artist_name: string }>;
+      const p1 = pickPresenterPersona(row.hostOneName);
+      const p2 = row.hostTwoName ? pickPresenterPersona(row.hostTwoName, 'cohost') : null;
+
+      const generated = await generateRadioShowWithGemini({
+        hourSlot: hourParts.hourSlotKey,
+        mood: `${row.timeWindowLabel} · ${row.showTitle}`,
+        showTitle: row.showTitle,
+        sponsorName: ch.sponsor_name,
+        sponsorCopies: [],
+        newsBulletins: bulletins,
+        shoutouts: shoutouts.map((s) => s.message),
+        featuredTracks: tracks.map((t) => ({ title: t.title, artist: t.artist_name })),
+        includeAudio: true,
+        dualHost: Boolean(row.hostTwoName),
+        preferredVoice: p1.voice,
+        hostOneName: row.hostOneName,
+        hostTwoName: row.hostTwoName,
+        hostTwoVoice: p2?.voice || null,
+        verbatimScriptText: row.useVerbatim ? composed.part1Script : null,
+      });
+
+      const showAudioUrl = generated.audioBase64
+        ? saveGeneratedWavFile(generated.audioBase64, 'shows', `show_h${hourIndex}`)
+        : null;
+
+      db.prepare(`
+        INSERT INTO radio_shows (hour_slot, title, presenter_name, presenter_voice, preset_mood, script_text, news_summary, shoutouts_json, slides_json, track_ids_json, audio_url, audio_base64, duration_sec)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, NULL, 3600)
+        ON CONFLICT(hour_slot) DO UPDATE SET
+          title = excluded.title,
+          presenter_name = excluded.presenter_name,
+          presenter_voice = excluded.presenter_voice,
+          preset_mood = excluded.preset_mood,
+          script_text = excluded.script_text,
+          news_summary = excluded.news_summary,
+          track_ids_json = excluded.track_ids_json,
+          audio_url = COALESCE(excluded.audio_url, radio_shows.audio_url),
+          audio_base64 = NULL
+      `).run(
+        hourParts.hourSlotKey,
+        generated.title,
+        row.hostsLabel,
+        generated.presenterVoice,
+        `${row.timeWindowLabel} · ${row.showTitle}`,
+        generated.scriptText,
+        generated.newsSummary,
+        JSON.stringify(shoutouts.map((s) => s.message)),
+        JSON.stringify(tracks.map((t) => t.id)),
+        showAudioUrl
+      );
+
+      checkpointDb(db);
+      writeAuditLog(db, req.user!.id, 'admin', 'SYNTHESIZE_24H_HOUR', 'radio_show', hourParts.hourSlotKey, {
+        hourIndex,
+        channelSlug: ch.slug,
+        hasAudio: Boolean(generated.audioBase64),
+      });
+
+      res.json({
+        ok: true,
+        kind: 'music_show',
+        title: generated.title,
+        hasAudio: Boolean(generated.audioBase64),
+      });
+      return;
+    }
+
+    const ep = await getOrGenerateChannelEpisode(ch.id, true, undefined, 0, hourIndex);
+    writeAuditLog(db, req.user!.id, 'admin', 'SYNTHESIZE_24H_HOUR', 'radio_channel_episode', ep.id, {
+      hourIndex,
+      channelSlug: ch.slug,
+      title: ep.title,
+    });
+    res.json({
+      ok: true,
+      kind: 'podcast_episode',
+      episodeId: ep.id,
+      title: ep.title,
+      hasAudio: Boolean(ep.audioBase64),
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to synthesize CAT hour script' });
+  }
+});
+
+app.post('/api/admin/broadcast/24h-schedule/reset', requireRole('admin'), (req: AuthRequest, res) => {
+  try {
+    const { hourIndex } = req.body as { hourIndex?: number | 'all' };
+    const targets =
+      hourIndex === 'all' || hourIndex === undefined
+        ? DEFAULT_24H_BROADCAST_PACK
+        : DEFAULT_24H_BROADCAST_PACK.filter((h) => h.hourIndex === Number(hourIndex));
+
+    if (targets.length === 0) {
+      res.status(400).json({ error: 'Invalid hourIndex for reset' });
+      return;
+    }
+
+    const upsert = db.prepare(`
+      INSERT INTO radio_24h_schedule (
+        hour_index, time_window, channel_slug, show_title, hosts_label,
+        host_one_name, host_two_name, is_voice_track, interaction_mode, language_focus,
+        segment1_script, segment2_script, segment3_script, segment4_script,
+        pod_a, pod_b, pod_c, verified_facts_json, use_verbatim, is_active, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+      ON CONFLICT(hour_index) DO UPDATE SET
+        time_window = excluded.time_window,
+        channel_slug = excluded.channel_slug,
+        show_title = excluded.show_title,
+        hosts_label = excluded.hosts_label,
+        host_one_name = excluded.host_one_name,
+        host_two_name = excluded.host_two_name,
+        is_voice_track = excluded.is_voice_track,
+        interaction_mode = excluded.interaction_mode,
+        language_focus = excluded.language_focus,
+        segment1_script = excluded.segment1_script,
+        segment2_script = excluded.segment2_script,
+        segment3_script = excluded.segment3_script,
+        segment4_script = excluded.segment4_script,
+        pod_a = excluded.pod_a,
+        pod_b = excluded.pod_b,
+        pod_c = excluded.pod_c,
+        verified_facts_json = excluded.verified_facts_json,
+        use_verbatim = excluded.use_verbatim,
+        is_active = excluded.is_active,
+        updated_at = datetime('now')
+    `);
+
+    for (const h of targets) {
+      upsert.run(
+        h.hourIndex,
+        h.timeWindowLabel,
+        h.channelSlug,
+        h.showTitle,
+        h.hostsLabel,
+        h.hostOneName,
+        h.hostTwoName,
+        h.isVoiceTrack ? 1 : 0,
+        h.interactionMode,
+        h.languageFocus,
+        h.segment1Script,
+        h.segment2Script,
+        h.segment3Script,
+        h.segment4Script,
+        h.podA,
+        h.podB,
+        h.podC,
+        JSON.stringify(h.verifiedFactRefs),
+        h.useVerbatim ? 1 : 0,
+        h.isActive ? 1 : 0
+      );
+      const hp = getLusakaCatParts(new Date(), h.hourIndex);
+      db.prepare(`DELETE FROM radio_channel_episodes WHERE hour_slot = ? OR hour_slot LIKE ?`).run(
+        hp.hourSlotKey,
+        `${hp.hourSlotKey}#%`
+      );
+      db.prepare(`DELETE FROM radio_shows WHERE hour_slot = ?`).run(hp.hourSlotKey);
+    }
+
+    if (hourIndex === 'all' || hourIndex === undefined) {
+      db.prepare(`UPDATE settings SET value = ?, updated_at = datetime('now') WHERE key = 'broadcast_clock_json'`).run(
+        JSON.stringify(STANDARD_60MIN_CLOCK_DEFAULT)
+      );
+      ensure24HourBroadcastSchedule(db);
+    }
+
+    checkpointDb(db);
+    writeAuditLog(db, req.user!.id, 'admin', 'RESET_24H_BROADCAST', 'radio_24h_schedule', String(hourIndex ?? 'all'), {
+      count: targets.length,
+    });
+    res.json({ ok: true, hours: get24HourScheduleRows(db) });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to reset broadcast schedule' });
+  }
+});
+
+app.put('/api/admin/broadcast/clock-config', requireRole('admin'), (req: AuthRequest, res) => {
+  try {
+    const { catHourOverride, verbatimMode, packDate, sixtyMinClock } = req.body as {
+      catHourOverride?: number | string | null;
+      verbatimMode?: boolean;
+      packDate?: string;
+      sixtyMinClock?: SixtyMinClockSegment[];
+    };
+
+    if (catHourOverride !== undefined) {
+      let cleanOverride = '';
+      if (catHourOverride !== null && String(catHourOverride).trim() !== '') {
+        const n = Number(catHourOverride);
+        if (!Number.isInteger(n) || n < 0 || n > 23) {
+          res.status(400).json({ error: 'catHourOverride must be blank or 0–23' });
+          return;
+        }
+        cleanOverride = String(n);
+      }
+      db.prepare(
+        `INSERT INTO settings (key, value, description) VALUES ('broadcast_cat_hour_override', ?, 'Optional CAT hour (0-23) override') ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
+      ).run(cleanOverride);
+    }
+
+    if (verbatimMode !== undefined) {
+      db.prepare(
+        `INSERT INTO settings (key, value, description) VALUES ('broadcast_verbatim_mode', ?, 'Verbatim TTS toggle') ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
+      ).run(verbatimMode ? '1' : '0');
+    }
+
+    if (packDate !== undefined && packDate.trim()) {
+      db.prepare(
+        `INSERT INTO settings (key, value, description) VALUES ('broadcast_pack_date', ?, 'Broadcast script pack date label') ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
+      ).run(packDate.trim().slice(0, 80));
+    }
+
+    if (Array.isArray(sixtyMinClock) && sixtyMinClock.length > 0) {
+      const sanitized: SixtyMinClockSegment[] = sixtyMinClock.slice(0, 12).map((s, idx) => ({
+        id: String(s.id || `seg_${idx}`).slice(0, 32),
+        window: String(s.window || ':00–:15').slice(0, 24),
+        label: String(s.label || 'Segment').slice(0, 120),
+        kind: s.kind === 'ad_pod' ? 'ad_pod' : 'editorial',
+        durationSec: Math.max(10, Math.min(3600, Number(s.durationSec || 60))),
+        notes: String(s.notes || '').slice(0, 280),
+      }));
+      db.prepare(
+        `INSERT INTO settings (key, value, description) VALUES ('broadcast_clock_json', ?, '60-minute hourly broadcast clock') ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
+      ).run(JSON.stringify(sanitized));
+    }
+
+    checkpointDb(db);
+    writeAuditLog(db, req.user!.id, 'admin', 'UPDATE_BROADCAST_CLOCK_CONFIG', 'settings', 'broadcast_clock', {
+      catHourOverride,
+      verbatimMode,
+      packDate,
+    });
+    res.json({ ok: true, context: getEffectiveCatContext() });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to update broadcast clock config' });
+  }
+});
+
 app.put('/api/admin/settings', requireRole('admin'), (req: AuthRequest, res) => {
   const { key, value } = req.body as { key?: string; value?: string };
   if (!key || value === undefined) {
@@ -5732,6 +7384,824 @@ app.post('/api/admin/assistant', requireRole('admin'), async (req: AuthRequest, 
   }
 });
 
+// ==================== MULTI-COMPANY VIDEO LIVE STREAMS ====================
+
+interface LiveStreamRoomParticipant {
+  ws: WebSocket;
+  role: 'viewer' | 'broadcaster';
+  userId: number | null;
+}
+
+const liveStreamRooms = new Map<number, Set<LiveStreamRoomParticipant>>();
+
+function getLiveRoomViewerCount(streamId: number): number {
+  const room = liveStreamRooms.get(streamId);
+  if (!room) return 0;
+  let count = 0;
+  for (const p of room) {
+    if (p.ws.readyState === WebSocket.OPEN && p.role === 'viewer') count++;
+  }
+  return count;
+}
+
+function broadcastToLiveStreamRoom(streamId: number, payload: Record<string, unknown>, excludeWs?: WebSocket) {
+  const room = liveStreamRooms.get(streamId);
+  if (!room) return;
+  const serialized = JSON.stringify(payload);
+  for (const participant of room) {
+    if (participant.ws !== excludeWs && participant.ws.readyState === WebSocket.OPEN) {
+      participant.ws.send(serialized);
+    }
+  }
+}
+
+function syncRoomViewerCountToDb(streamId: number) {
+  const count = getLiveRoomViewerCount(streamId);
+  db.prepare(`
+    UPDATE brand_live_streams
+    SET viewer_count = ?,
+        peak_viewers = MAX(peak_viewers, ?)
+    WHERE id = ?
+  `).run(count, count, streamId);
+  broadcastToLiveStreamRoom(streamId, {
+    type: 'viewer_count',
+    streamId,
+    viewerCount: count,
+  });
+}
+
+function listEnrichedLiveStreams(viewerUserId: number | null, includeDrafts = false) {
+  const whereClause = includeDrafts
+    ? ''
+    : `WHERE s.status IN ('live', 'scheduled', 'paused', 'ended')`;
+  const rows = db
+    .prepare(
+      `SELECT s.*, c.title as campaign_title
+       FROM brand_live_streams s
+       LEFT JOIN campaigns c ON c.id = s.campaign_id
+       ${whereClause}
+       ORDER BY
+         CASE s.status WHEN 'live' THEN 0 WHEN 'scheduled' THEN 1 WHEN 'paused' THEN 2 WHEN 'draft' THEN 3 ELSE 4 END,
+         s.is_featured DESC,
+         COALESCE(s.started_at, s.scheduled_start_at, s.created_at) DESC,
+         s.id DESC`
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  const viewerMap = new Map<
+    number,
+    { gbuzz_earned: number; minutes_credited: number; join_bonus_claimed: number }
+  >();
+  if (viewerUserId) {
+    const vRows = db
+      .prepare(
+        `SELECT stream_id, gbuzz_earned, minutes_credited, join_bonus_claimed
+         FROM live_stream_viewers WHERE user_id = ?`
+      )
+      .all(viewerUserId) as Array<{
+      stream_id: number;
+      gbuzz_earned: number;
+      minutes_credited: number;
+      join_bonus_claimed: number;
+    }>;
+    for (const v of vRows) viewerMap.set(Number(v.stream_id), v);
+  }
+
+  return rows.map((r) => {
+    const sid = Number(r.id);
+    const liveCount = getLiveRoomViewerCount(sid);
+    return mapStreamRow(r, liveCount > 0 ? liveCount : Number(r.viewer_count || 0), viewerMap.get(sid) || null);
+  });
+}
+
+app.get('/api/live-streams', optionalAuth, (req: AuthRequest, res) => {
+  const streams = listEnrichedLiveStreams(req.user?.id ?? null, false);
+  res.json({ streams });
+});
+
+app.post('/api/live-streams/:id/join', requireAuth, (req: AuthRequest, res) => {
+  try {
+    const streamId = Number(req.params.id);
+    const result = creditLiveStreamJoinAndWatch(db, {
+      userId: req.user!.id,
+      streamId,
+      action: 'join',
+    });
+    const updatedRow = db
+      .prepare(`SELECT s.*, c.title as campaign_title FROM brand_live_streams s LEFT JOIN campaigns c ON c.id = s.campaign_id WHERE s.id = ?`)
+      .get(streamId) as Record<string, unknown> | undefined;
+    res.json({
+      ...result,
+      stream: updatedRow ? mapStreamRow(updatedRow, getLiveRoomViewerCount(streamId)) : null,
+    });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Could not join live stream' });
+  }
+});
+
+app.post('/api/live-streams/:id/watch-tick', requireAuth, (req: AuthRequest, res) => {
+  try {
+    const streamId = Number(req.params.id);
+    const result = creditLiveStreamJoinAndWatch(db, {
+      userId: req.user!.id,
+      streamId,
+      action: 'tick',
+    });
+    res.json(result);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Watch reward unavailable';
+    const status = /full minute/i.test(msg) ? 429 : 400;
+    res.status(status).json({ error: msg });
+  }
+});
+
+app.get('/api/live-streams/:id/comments', (req, res) => {
+  const streamId = Number(req.params.id);
+  const comments = db
+    .prepare(
+      `SELECT id, stream_id, user_id, display_name, body, is_pinned, created_at
+       FROM live_stream_comments
+       WHERE stream_id = ? AND is_deleted = 0
+       ORDER BY is_pinned DESC, id DESC
+       LIMIT 60`
+    )
+    .all(streamId);
+  res.json({ comments: comments.reverse() });
+});
+
+app.post('/api/live-streams/:id/comments', requireAuth, (req: AuthRequest, res) => {
+  try {
+    const streamId = Number(req.params.id);
+    const stream = db
+      .prepare('SELECT id, chat_enabled, status FROM brand_live_streams WHERE id = ?')
+      .get(streamId) as { id: number; chat_enabled: number; status: string } | undefined;
+    if (!stream) {
+      res.status(404).json({ error: 'Live stream not found' });
+      return;
+    }
+    if (stream.chat_enabled !== 1) {
+      res.status(403).json({ error: 'Chat is disabled for this broadcast' });
+      return;
+    }
+    const body = String((req.body as { body?: string }).body || '').trim().slice(0, 240);
+    if (!body) {
+      res.status(400).json({ error: 'Comment text is required' });
+      return;
+    }
+    const ins = db
+      .prepare(
+        `INSERT INTO live_stream_comments (stream_id, user_id, display_name, body)
+         VALUES (?, ?, ?, ?)`
+      )
+      .run(streamId, req.user!.id, req.user!.display_name, body);
+    const comment = db
+      .prepare('SELECT id, stream_id, user_id, display_name, body, is_pinned, created_at FROM live_stream_comments WHERE id = ?')
+      .get(Number(ins.lastInsertRowid)) as Record<string, unknown>;
+
+    broadcastToLiveStreamRoom(streamId, {
+      type: 'chat_message',
+      streamId,
+      comment,
+    });
+    res.json({ ok: true, comment });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Could not post comment' });
+  }
+});
+
+app.delete('/api/live-streams/:id/comments/:commentId', requireRole('brand', 'admin'), (req: AuthRequest, res) => {
+  const streamId = Number(req.params.id);
+  const commentId = Number(req.params.commentId);
+  const stream = db
+    .prepare('SELECT id, brand_user_id FROM brand_live_streams WHERE id = ?')
+    .get(streamId) as { id: number; brand_user_id: number } | undefined;
+  if (!stream) {
+    res.status(404).json({ error: 'Stream not found' });
+    return;
+  }
+  if (req.user!.role !== 'admin' && stream.brand_user_id !== req.user!.id) {
+    res.status(403).json({ error: 'Forbidden' });
+    return;
+  }
+  db.prepare('UPDATE live_stream_comments SET is_deleted = 1 WHERE id = ? AND stream_id = ?').run(commentId, streamId);
+  broadcastToLiveStreamRoom(streamId, { type: 'comment_deleted', streamId, commentId });
+  res.json({ ok: true });
+});
+
+app.get('/api/brand/live-streams', requireRole('brand', 'admin'), (req: AuthRequest, res) => {
+  const filterClause = req.user!.role === 'admin' ? '' : 'WHERE s.brand_user_id = ?';
+  const args = req.user!.role === 'admin' ? [] : [req.user!.id];
+  const rows = db
+    .prepare(
+      `SELECT s.*, c.title as campaign_title
+       FROM brand_live_streams s
+       LEFT JOIN campaigns c ON c.id = s.campaign_id
+       ${filterClause}
+       ORDER BY CASE s.status WHEN 'live' THEN 0 WHEN 'scheduled' THEN 1 WHEN 'paused' THEN 2 WHEN 'draft' THEN 3 ELSE 4 END, s.id DESC`
+    )
+    .all(...args) as Array<Record<string, unknown>>;
+  res.json({
+    streams: rows.map((r) => mapStreamRow(r, getLiveRoomViewerCount(Number(r.id)))),
+  });
+});
+
+app.post('/api/brand/live-streams', requireRole('brand', 'admin'), (req: AuthRequest, res) => {
+  try {
+    const body = req.body as Record<string, unknown>;
+    const normalized = normalizeStreamInput(db, {
+      brandUserId: req.user!.id,
+      brandName: body.brandName ? String(body.brandName) : req.user!.company_name || req.user!.display_name,
+      campaignId: body.campaignId ? Number(body.campaignId) : null,
+      title: String(body.title || ''),
+      description: body.description ? String(body.description) : '',
+      category: body.category ? String(body.category) : 'Brand Showcase',
+      sourceType: (body.sourceType as 'youtube_live' | 'direct_video' | 'studio_camera') || 'youtube_live',
+      youtubeUrl: body.youtubeUrl ? String(body.youtubeUrl) : null,
+      streamUrl: body.streamUrl ? String(body.streamUrl) : null,
+      rtmpIngestUrl: body.rtmpIngestUrl
+        ? String(body.rtmpIngestUrl)
+        : getSettingString(db, 'live_video_rtmp_ingest_base', 'rtmp://a.rtmp.youtube.com/live2'),
+      streamKey: body.streamKey ? String(body.streamKey) : null,
+      thumbnailUrl: body.thumbnailUrl ? String(body.thumbnailUrl) : null,
+      status: (body.status as LiveStreamStatus) || 'scheduled',
+      scheduledStartAt: body.scheduledStartAt ? String(body.scheduledStartAt) : null,
+      gbuzzPerMin:
+        body.gbuzzPerMin !== undefined
+          ? Number(body.gbuzzPerMin)
+          : getSettingNumber(db, 'live_video_gbuzz_per_min', 2),
+      joinBonusGbuzz:
+        body.joinBonusGbuzz !== undefined
+          ? Number(body.joinBonusGbuzz)
+          : getSettingNumber(db, 'live_video_join_bonus_gbuzz', 2),
+      maxGbuzzPerViewer: body.maxGbuzzPerViewer !== undefined ? Number(body.maxGbuzzPerViewer) : 40,
+      requirePhoneVerified:
+        body.requirePhoneVerified !== undefined
+          ? Boolean(body.requirePhoneVerified)
+          : getSettingNumber(db, 'live_video_require_phone_verified', 0) === 1,
+      isFeatured: false,
+      chatEnabled: body.chatEnabled !== false,
+    });
+
+    const ins = db
+      .prepare(
+        `INSERT INTO brand_live_streams (
+           brand_user_id, brand_name, campaign_id, title, description, category,
+           source_type, youtube_url, youtube_video_id, youtube_channel_id, stream_url,
+           rtmp_ingest_url, stream_key_masked, thumbnail_url, status, scheduled_start_at,
+           started_at, gbuzz_per_min, join_bonus_gbuzz, max_gbuzz_per_viewer,
+           require_phone_verified, is_featured, chat_enabled, created_by
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${normalized.status === 'live' ? "datetime('now')" : 'NULL'}, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        normalized.brandUserId,
+        normalized.brandName,
+        normalized.campaignId,
+        normalized.title,
+        normalized.description,
+        normalized.category,
+        normalized.sourceType,
+        normalized.youtubeUrl,
+        normalized.youtubeVideoId,
+        normalized.youtubeChannelId,
+        normalized.streamUrl,
+        normalized.rtmpIngestUrl,
+        normalized.streamKeyMasked,
+        normalized.thumbnailUrl,
+        normalized.status,
+        normalized.scheduledStartAt,
+        normalized.gbuzzPerMin,
+        normalized.joinBonusGbuzz,
+        normalized.maxGbuzzPerViewer,
+        normalized.requirePhoneVerified,
+        normalized.isFeatured,
+        normalized.chatEnabled,
+        req.user!.id
+      );
+
+    const streamId = Number(ins.lastInsertRowid);
+    writeAuditLog(db, req.user!.id, req.user!.role, 'CREATE_BRAND_LIVE_STREAM', 'brand_live_stream', streamId, {
+      brandName: normalized.brandName,
+      title: normalized.title,
+      sourceType: normalized.sourceType,
+      status: normalized.status,
+    });
+    checkpointDb(db);
+    const created = db
+      .prepare('SELECT s.*, c.title as campaign_title FROM brand_live_streams s LEFT JOIN campaigns c ON c.id = s.campaign_id WHERE s.id = ?')
+      .get(streamId) as Record<string, unknown>;
+    res.json({ ok: true, stream: mapStreamRow(created) });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Could not create live stream' });
+  }
+});
+
+app.patch('/api/brand/live-streams/:id', requireRole('brand', 'admin'), (req: AuthRequest, res) => {
+  try {
+    const streamId = Number(req.params.id);
+    const existing = db.prepare('SELECT * FROM brand_live_streams WHERE id = ?').get(streamId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Live stream not found' });
+      return;
+    }
+    if (req.user!.role !== 'admin' && Number(existing.brand_user_id) !== req.user!.id) {
+      res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown>;
+    const normalized = normalizeStreamInput(db, {
+      brandUserId: Number(existing.brand_user_id),
+      brandName: body.brandName !== undefined ? String(body.brandName) : String(existing.brand_name),
+      campaignId:
+        body.campaignId !== undefined
+          ? body.campaignId
+            ? Number(body.campaignId)
+            : null
+          : existing.campaign_id
+          ? Number(existing.campaign_id)
+          : null,
+      title: body.title !== undefined ? String(body.title) : String(existing.title),
+      description: body.description !== undefined ? String(body.description) : String(existing.description || ''),
+      category: body.category !== undefined ? String(body.category) : String(existing.category || 'Brand Showcase'),
+      sourceType:
+        (body.sourceType as 'youtube_live' | 'direct_video' | 'studio_camera') ||
+        (String(existing.source_type) as 'youtube_live' | 'direct_video' | 'studio_camera'),
+      youtubeUrl:
+        body.youtubeUrl !== undefined
+          ? body.youtubeUrl
+            ? String(body.youtubeUrl)
+            : null
+          : existing.youtube_url
+          ? String(existing.youtube_url)
+          : null,
+      streamUrl:
+        body.streamUrl !== undefined
+          ? body.streamUrl
+            ? String(body.streamUrl)
+            : null
+          : existing.stream_url
+          ? String(existing.stream_url)
+          : null,
+      rtmpIngestUrl:
+        body.rtmpIngestUrl !== undefined
+          ? body.rtmpIngestUrl
+            ? String(body.rtmpIngestUrl)
+            : null
+          : existing.rtmp_ingest_url
+          ? String(existing.rtmp_ingest_url)
+          : null,
+      streamKey: body.streamKey ? String(body.streamKey) : null,
+      thumbnailUrl:
+        body.thumbnailUrl !== undefined
+          ? body.thumbnailUrl
+            ? String(body.thumbnailUrl)
+            : null
+          : existing.thumbnail_url
+          ? String(existing.thumbnail_url)
+          : null,
+      status: (body.status as LiveStreamStatus) || (String(existing.status) as LiveStreamStatus),
+      scheduledStartAt:
+        body.scheduledStartAt !== undefined
+          ? body.scheduledStartAt
+            ? String(body.scheduledStartAt)
+            : null
+          : existing.scheduled_start_at
+          ? String(existing.scheduled_start_at)
+          : null,
+      gbuzzPerMin: body.gbuzzPerMin !== undefined ? Number(body.gbuzzPerMin) : Number(existing.gbuzz_per_min),
+      joinBonusGbuzz:
+        body.joinBonusGbuzz !== undefined ? Number(body.joinBonusGbuzz) : Number(existing.join_bonus_gbuzz),
+      maxGbuzzPerViewer:
+        body.maxGbuzzPerViewer !== undefined ? Number(body.maxGbuzzPerViewer) : Number(existing.max_gbuzz_per_viewer),
+      requirePhoneVerified:
+        body.requirePhoneVerified !== undefined
+          ? Boolean(body.requirePhoneVerified)
+          : Number(existing.require_phone_verified) === 1,
+      isFeatured: Number(existing.is_featured) === 1,
+      chatEnabled: body.chatEnabled !== undefined ? Boolean(body.chatEnabled) : Number(existing.chat_enabled) === 1,
+    });
+
+    db.prepare(
+      `UPDATE brand_live_streams
+       SET brand_name = ?, campaign_id = ?, title = ?, description = ?, category = ?,
+           source_type = ?, youtube_url = ?, youtube_video_id = ?, youtube_channel_id = ?, stream_url = ?,
+           rtmp_ingest_url = ?, stream_key_masked = COALESCE(?, stream_key_masked), thumbnail_url = ?,
+           status = ?, scheduled_start_at = ?, gbuzz_per_min = ?, join_bonus_gbuzz = ?,
+           max_gbuzz_per_viewer = ?, require_phone_verified = ?, chat_enabled = ?,
+           started_at = CASE WHEN ? = 'live' AND started_at IS NULL THEN datetime('now') ELSE started_at END,
+           ended_at = CASE WHEN ? = 'ended' THEN datetime('now') WHEN ? = 'live' THEN NULL ELSE ended_at END,
+           updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(
+      normalized.brandName,
+      normalized.campaignId,
+      normalized.title,
+      normalized.description,
+      normalized.category,
+      normalized.sourceType,
+      normalized.youtubeUrl,
+      normalized.youtubeVideoId,
+      normalized.youtubeChannelId,
+      normalized.streamUrl,
+      normalized.rtmpIngestUrl,
+      normalized.streamKeyMasked,
+      normalized.thumbnailUrl,
+      normalized.status,
+      normalized.scheduledStartAt,
+      normalized.gbuzzPerMin,
+      normalized.joinBonusGbuzz,
+      normalized.maxGbuzzPerViewer,
+      normalized.requirePhoneVerified,
+      normalized.chatEnabled,
+      normalized.status,
+      normalized.status,
+      normalized.status,
+      streamId
+    );
+
+    checkpointDb(db);
+    broadcastToLiveStreamRoom(streamId, { type: 'stream_status', streamId, status: normalized.status });
+    const updated = db
+      .prepare('SELECT s.*, c.title as campaign_title FROM brand_live_streams s LEFT JOIN campaigns c ON c.id = s.campaign_id WHERE s.id = ?')
+      .get(streamId) as Record<string, unknown>;
+    res.json({ ok: true, stream: mapStreamRow(updated, getLiveRoomViewerCount(streamId)) });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to update stream' });
+  }
+});
+
+app.post('/api/brand/live-streams/:id/status', requireRole('brand', 'admin'), (req: AuthRequest, res) => {
+  try {
+    const streamId = Number(req.params.id);
+    const status = String((req.body as { status?: string }).status || '') as LiveStreamStatus;
+    if (!['draft', 'scheduled', 'live', 'paused', 'ended'].includes(status)) {
+      res.status(400).json({ error: 'Invalid status' });
+      return;
+    }
+    const stream = updateLiveStreamStatus(db, req.user!.id, req.user!.role, streamId, status);
+    checkpointDb(db);
+    broadcastToLiveStreamRoom(streamId, { type: 'stream_status', streamId, status });
+    res.json({ ok: true, stream });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Could not change live status' });
+  }
+});
+
+app.delete('/api/brand/live-streams/:id', requireRole('brand', 'admin'), (req: AuthRequest, res) => {
+  const streamId = Number(req.params.id);
+  const existing = db.prepare('SELECT id, brand_user_id, title FROM brand_live_streams WHERE id = ?').get(streamId) as
+    | { id: number; brand_user_id: number; title: string }
+    | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Live stream not found' });
+    return;
+  }
+  if (req.user!.role !== 'admin' && existing.brand_user_id !== req.user!.id) {
+    res.status(403).json({ error: 'Forbidden' });
+    return;
+  }
+  db.prepare('DELETE FROM brand_live_streams WHERE id = ?').run(streamId);
+  checkpointDb(db);
+  writeAuditLog(db, req.user!.id, req.user!.role, 'DELETE_BRAND_LIVE_STREAM', 'brand_live_stream', streamId, {
+    title: existing.title,
+  });
+  res.json({ ok: true });
+});
+
+// Admin full live stream setup & YouTube linking APIs
+app.get('/api/admin/live-streams', requireRole('admin'), (_req, res) => {
+  const streams = listEnrichedLiveStreams(null, true);
+  const brandAccounts = db
+    .prepare(
+      `SELECT id, display_name, email, company_name, company_sector, role
+       FROM users WHERE role IN ('brand', 'admin')
+       ORDER BY CASE WHEN role = 'brand' THEN 0 ELSE 1 END, id ASC`
+    )
+    .all();
+  res.json({ streams, brandAccounts });
+});
+
+app.post('/api/admin/live-streams/validate-youtube', requireRole('admin', 'brand'), (req: AuthRequest, res) => {
+  const url = String((req.body as { url?: string }).url || '');
+  const parsed = parseYouTubeLiveLink(url);
+  res.json(parsed);
+});
+
+app.post('/api/admin/live-streams', requireRole('admin'), (req: AuthRequest, res) => {
+  try {
+    const body = req.body as Record<string, unknown>;
+    const targetBrandUserId = Number(body.brandUserId || req.user!.id);
+    const normalized = normalizeStreamInput(db, {
+      brandUserId: targetBrandUserId,
+      brandName: body.brandName ? String(body.brandName) : null,
+      campaignId: body.campaignId ? Number(body.campaignId) : null,
+      title: String(body.title || ''),
+      description: body.description ? String(body.description) : '',
+      category: body.category ? String(body.category) : 'Brand Showcase',
+      sourceType: (body.sourceType as 'youtube_live' | 'direct_video' | 'studio_camera') || 'youtube_live',
+      youtubeUrl: body.youtubeUrl ? String(body.youtubeUrl) : null,
+      streamUrl: body.streamUrl ? String(body.streamUrl) : null,
+      rtmpIngestUrl: body.rtmpIngestUrl
+        ? String(body.rtmpIngestUrl)
+        : getSettingString(db, 'live_video_rtmp_ingest_base', 'rtmp://a.rtmp.youtube.com/live2'),
+      streamKey: body.streamKey ? String(body.streamKey) : null,
+      thumbnailUrl: body.thumbnailUrl ? String(body.thumbnailUrl) : null,
+      status: (body.status as LiveStreamStatus) || 'scheduled',
+      scheduledStartAt: body.scheduledStartAt ? String(body.scheduledStartAt) : null,
+      gbuzzPerMin:
+        body.gbuzzPerMin !== undefined
+          ? Number(body.gbuzzPerMin)
+          : getSettingNumber(db, 'live_video_gbuzz_per_min', 2),
+      joinBonusGbuzz:
+        body.joinBonusGbuzz !== undefined
+          ? Number(body.joinBonusGbuzz)
+          : getSettingNumber(db, 'live_video_join_bonus_gbuzz', 2),
+      maxGbuzzPerViewer: body.maxGbuzzPerViewer !== undefined ? Number(body.maxGbuzzPerViewer) : 40,
+      requirePhoneVerified:
+        body.requirePhoneVerified !== undefined
+          ? Boolean(body.requirePhoneVerified)
+          : getSettingNumber(db, 'live_video_require_phone_verified', 0) === 1,
+      isFeatured: Boolean(body.isFeatured),
+      chatEnabled: body.chatEnabled !== false,
+      moderationNotes: body.moderationNotes ? String(body.moderationNotes) : null,
+    });
+
+    const ins = db
+      .prepare(
+        `INSERT INTO brand_live_streams (
+           brand_user_id, brand_name, campaign_id, title, description, category,
+           source_type, youtube_url, youtube_video_id, youtube_channel_id, stream_url,
+           rtmp_ingest_url, stream_key_masked, thumbnail_url, status, scheduled_start_at,
+           started_at, gbuzz_per_min, join_bonus_gbuzz, max_gbuzz_per_viewer,
+           require_phone_verified, is_featured, chat_enabled, moderation_notes, created_by
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${normalized.status === 'live' ? "datetime('now')" : 'NULL'}, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        normalized.brandUserId,
+        normalized.brandName,
+        normalized.campaignId,
+        normalized.title,
+        normalized.description,
+        normalized.category,
+        normalized.sourceType,
+        normalized.youtubeUrl,
+        normalized.youtubeVideoId,
+        normalized.youtubeChannelId,
+        normalized.streamUrl,
+        normalized.rtmpIngestUrl,
+        normalized.streamKeyMasked,
+        normalized.thumbnailUrl,
+        normalized.status,
+        normalized.scheduledStartAt,
+        normalized.gbuzzPerMin,
+        normalized.joinBonusGbuzz,
+        normalized.maxGbuzzPerViewer,
+        normalized.requirePhoneVerified,
+        normalized.isFeatured,
+        normalized.chatEnabled,
+        normalized.moderationNotes,
+        req.user!.id
+      );
+
+    const streamId = Number(ins.lastInsertRowid);
+    checkpointDb(db);
+    writeAuditLog(db, req.user!.id, 'admin', 'ADMIN_CREATE_LIVE_STREAM', 'brand_live_stream', streamId, {
+      brandUserId: normalized.brandUserId,
+      brandName: normalized.brandName,
+      title: normalized.title,
+      sourceType: normalized.sourceType,
+    });
+    const created = db
+      .prepare('SELECT s.*, c.title as campaign_title FROM brand_live_streams s LEFT JOIN campaigns c ON c.id = s.campaign_id WHERE s.id = ?')
+      .get(streamId) as Record<string, unknown>;
+    res.json({ ok: true, stream: mapStreamRow(created) });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Admin failed to create live stream' });
+  }
+});
+
+app.patch('/api/admin/live-streams/:id', requireRole('admin'), (req: AuthRequest, res) => {
+  try {
+    const streamId = Number(req.params.id);
+    const existing = db.prepare('SELECT * FROM brand_live_streams WHERE id = ?').get(streamId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Live stream not found' });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown>;
+    const normalized = normalizeStreamInput(db, {
+      brandUserId: body.brandUserId ? Number(body.brandUserId) : Number(existing.brand_user_id),
+      brandName: body.brandName !== undefined ? String(body.brandName) : String(existing.brand_name),
+      campaignId:
+        body.campaignId !== undefined
+          ? body.campaignId
+            ? Number(body.campaignId)
+            : null
+          : existing.campaign_id
+          ? Number(existing.campaign_id)
+          : null,
+      title: body.title !== undefined ? String(body.title) : String(existing.title),
+      description: body.description !== undefined ? String(body.description) : String(existing.description || ''),
+      category: body.category !== undefined ? String(body.category) : String(existing.category || 'Brand Showcase'),
+      sourceType:
+        (body.sourceType as 'youtube_live' | 'direct_video' | 'studio_camera') ||
+        (String(existing.source_type) as 'youtube_live' | 'direct_video' | 'studio_camera'),
+      youtubeUrl:
+        body.youtubeUrl !== undefined
+          ? body.youtubeUrl
+            ? String(body.youtubeUrl)
+            : null
+          : existing.youtube_url
+          ? String(existing.youtube_url)
+          : null,
+      streamUrl:
+        body.streamUrl !== undefined
+          ? body.streamUrl
+            ? String(body.streamUrl)
+            : null
+          : existing.stream_url
+          ? String(existing.stream_url)
+          : null,
+      rtmpIngestUrl:
+        body.rtmpIngestUrl !== undefined
+          ? body.rtmpIngestUrl
+            ? String(body.rtmpIngestUrl)
+            : null
+          : existing.rtmp_ingest_url
+          ? String(existing.rtmp_ingest_url)
+          : null,
+      streamKey: body.streamKey ? String(body.streamKey) : null,
+      thumbnailUrl:
+        body.thumbnailUrl !== undefined
+          ? body.thumbnailUrl
+            ? String(body.thumbnailUrl)
+            : null
+          : existing.thumbnail_url
+          ? String(existing.thumbnail_url)
+          : null,
+      status: (body.status as LiveStreamStatus) || (String(existing.status) as LiveStreamStatus),
+      scheduledStartAt:
+        body.scheduledStartAt !== undefined
+          ? body.scheduledStartAt
+            ? String(body.scheduledStartAt)
+            : null
+          : existing.scheduled_start_at
+          ? String(existing.scheduled_start_at)
+          : null,
+      gbuzzPerMin: body.gbuzzPerMin !== undefined ? Number(body.gbuzzPerMin) : Number(existing.gbuzz_per_min),
+      joinBonusGbuzz:
+        body.joinBonusGbuzz !== undefined ? Number(body.joinBonusGbuzz) : Number(existing.join_bonus_gbuzz),
+      maxGbuzzPerViewer:
+        body.maxGbuzzPerViewer !== undefined ? Number(body.maxGbuzzPerViewer) : Number(existing.max_gbuzz_per_viewer),
+      requirePhoneVerified:
+        body.requirePhoneVerified !== undefined
+          ? Boolean(body.requirePhoneVerified)
+          : Number(existing.require_phone_verified) === 1,
+      isFeatured: body.isFeatured !== undefined ? Boolean(body.isFeatured) : Number(existing.is_featured) === 1,
+      chatEnabled: body.chatEnabled !== undefined ? Boolean(body.chatEnabled) : Number(existing.chat_enabled) === 1,
+      moderationNotes:
+        body.moderationNotes !== undefined
+          ? body.moderationNotes
+            ? String(body.moderationNotes)
+            : null
+          : existing.moderation_notes
+          ? String(existing.moderation_notes)
+          : null,
+    });
+
+    db.prepare(
+      `UPDATE brand_live_streams
+       SET brand_user_id = ?, brand_name = ?, campaign_id = ?, title = ?, description = ?, category = ?,
+           source_type = ?, youtube_url = ?, youtube_video_id = ?, youtube_channel_id = ?, stream_url = ?,
+           rtmp_ingest_url = ?, stream_key_masked = COALESCE(?, stream_key_masked), thumbnail_url = ?,
+           status = ?, scheduled_start_at = ?, gbuzz_per_min = ?, join_bonus_gbuzz = ?,
+           max_gbuzz_per_viewer = ?, require_phone_verified = ?, is_featured = ?, chat_enabled = ?,
+           moderation_notes = ?,
+           started_at = CASE WHEN ? = 'live' AND started_at IS NULL THEN datetime('now') ELSE started_at END,
+           ended_at = CASE WHEN ? = 'ended' THEN datetime('now') WHEN ? = 'live' THEN NULL ELSE ended_at END,
+           updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(
+      normalized.brandUserId,
+      normalized.brandName,
+      normalized.campaignId,
+      normalized.title,
+      normalized.description,
+      normalized.category,
+      normalized.sourceType,
+      normalized.youtubeUrl,
+      normalized.youtubeVideoId,
+      normalized.youtubeChannelId,
+      normalized.streamUrl,
+      normalized.rtmpIngestUrl,
+      normalized.streamKeyMasked,
+      normalized.thumbnailUrl,
+      normalized.status,
+      normalized.scheduledStartAt,
+      normalized.gbuzzPerMin,
+      normalized.joinBonusGbuzz,
+      normalized.maxGbuzzPerViewer,
+      normalized.requirePhoneVerified,
+      normalized.isFeatured,
+      normalized.chatEnabled,
+      normalized.moderationNotes,
+      normalized.status,
+      normalized.status,
+      normalized.status,
+      streamId
+    );
+
+    checkpointDb(db);
+    broadcastToLiveStreamRoom(streamId, { type: 'stream_status', streamId, status: normalized.status });
+    writeAuditLog(db, req.user!.id, 'admin', 'ADMIN_UPDATE_LIVE_STREAM', 'brand_live_stream', streamId, {
+      status: normalized.status,
+      sourceType: normalized.sourceType,
+    });
+    const updated = db
+      .prepare('SELECT s.*, c.title as campaign_title FROM brand_live_streams s LEFT JOIN campaigns c ON c.id = s.campaign_id WHERE s.id = ?')
+      .get(streamId) as Record<string, unknown>;
+    res.json({ ok: true, stream: mapStreamRow(updated, getLiveRoomViewerCount(streamId)) });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Admin failed to update live stream' });
+  }
+});
+
+app.put('/api/admin/live-streams/settings', requireRole('admin'), (req: AuthRequest, res) => {
+  try {
+    const body = req.body as {
+      gbuzzPerMin?: number;
+      joinBonusGbuzz?: number;
+      dailyMinutesCap?: number;
+      requirePhoneVerified?: boolean;
+      youtubeDefaultChannelUrl?: string;
+      rtmpIngestBase?: string;
+    };
+
+    const updates: Array<[string, string]> = [];
+    if (body.gbuzzPerMin !== undefined) {
+      updates.push(['live_video_gbuzz_per_min', String(Math.max(0, Math.min(50, Math.round(Number(body.gbuzzPerMin)))))]);
+    }
+    if (body.joinBonusGbuzz !== undefined) {
+      updates.push(['live_video_join_bonus_gbuzz', String(Math.max(0, Math.min(50, Math.round(Number(body.joinBonusGbuzz)))))]);
+    }
+    if (body.dailyMinutesCap !== undefined) {
+      updates.push(['daily_live_video_minutes_cap', String(Math.max(1, Math.min(240, Math.round(Number(body.dailyMinutesCap)))))]);
+    }
+    if (body.requirePhoneVerified !== undefined) {
+      updates.push(['live_video_require_phone_verified', body.requirePhoneVerified ? '1' : '0']);
+    }
+    if (body.youtubeDefaultChannelUrl !== undefined) {
+      const cleanYt = body.youtubeDefaultChannelUrl.trim();
+      if (cleanYt) {
+        const parsed = parseYouTubeLiveLink(cleanYt);
+        if (!parsed.valid) throw new Error(parsed.error || 'Invalid default YouTube URL');
+      }
+      updates.push(['live_video_youtube_default_channel_url', cleanYt]);
+    }
+    if (body.rtmpIngestBase !== undefined) {
+      const cleanRtmp = body.rtmpIngestBase.trim();
+      if (cleanRtmp && !/^rtmps?:\/\//i.test(cleanRtmp) && !/^https?:\/\//i.test(cleanRtmp)) {
+        throw new Error('RTMP ingest base must start with rtmp://, rtmps://, or https://');
+      }
+      updates.push(['live_video_rtmp_ingest_base', cleanRtmp || 'rtmp://a.rtmp.youtube.com/live2']);
+    }
+
+    const stmt = db.prepare(`UPDATE settings SET value = ?, updated_at = datetime('now') WHERE key = ?`);
+    for (const [k, v] of updates) {
+      stmt.run(v, k);
+    }
+    checkpointDb(db);
+    writeAuditLog(db, req.user!.id, 'admin', 'UPDATE_LIVE_STREAM_SETTINGS', 'settings', 'live_video', {
+      updatedKeys: updates.map(([k]) => k),
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to update live stream settings' });
+  }
+});
+
+app.delete('/api/admin/live-streams/:id', requireRole('admin'), (req: AuthRequest, res) => {
+  const streamId = Number(req.params.id);
+  const existing = db.prepare('SELECT id, title FROM brand_live_streams WHERE id = ?').get(streamId) as
+    | { id: number; title: string }
+    | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Live stream not found' });
+    return;
+  }
+  db.prepare('DELETE FROM brand_live_streams WHERE id = ?').run(streamId);
+  checkpointDb(db);
+  writeAuditLog(db, req.user!.id, 'admin', 'ADMIN_DELETE_LIVE_STREAM', 'brand_live_stream', streamId, {
+    title: existing.title,
+  });
+  res.json({ ok: true });
+});
+
 // ==================== SERVER STARTUP (VITE / STATIC + LIVE WS) ====================
 
 async function attachLiveInterviewWebSocket(wss: WebSocketServer, ws: WebSocket, rawUrl: string) {
@@ -5742,25 +8212,101 @@ async function attachLiveInterviewWebSocket(wss: WebSocketServer, ws: WebSocket,
     const url = new URL(rawUrl, 'http://localhost');
     const channelId = Number(url.searchParams.get('channelId') || 0);
     const topicId = url.searchParams.get('topicId') ? Number(url.searchParams.get('topicId')) : undefined;
-    const guestName = (url.searchParams.get('guestName') || 'Live Guest').trim().slice(0, 60);
+    const trackId = url.searchParams.get('trackId') ? Number(url.searchParams.get('trackId')) : undefined;
+    const guestName = (url.searchParams.get('guestName') || 'Live Listener').trim().slice(0, 60);
+    const authToken = url.searchParams.get('token')?.trim() || '';
+    const inviteCode = url.searchParams.get('inviteCode')?.trim() || '';
+    const clientKey = url.searchParams.get('clientKey')?.trim() || '';
+
+    const authedUser = authToken ? getUserByToken(authToken) : undefined;
+    const validInvite = inviteCode
+      ? (db
+          .prepare(
+            `SELECT id FROM live_guest_bookings WHERE invite_code = ? AND status IN ('scheduled', 'waiting_room', 'on_air')`
+          )
+          .get(inviteCode) as { id: number } | undefined)
+      : undefined;
+
+    if (!authedUser && !validInvite && clientKey.length < 4) {
+      ws.send(JSON.stringify({ type: 'error', message: 'Studio caller ID missing — reload the player and try again.' }));
+      ws.close(4401, 'Unauthorized');
+      return;
+    }
 
     const ch = db
-      .prepare('SELECT id, name, category, topic_prompt, host_one_name, host_one_voice FROM radio_channels WHERE id = ?')
+      .prepare(
+        `SELECT id, slug, name, category, format, topic_prompt, sponsor_name,
+                dual_host, host_one_name, host_one_voice, host_two_name
+         FROM radio_channels WHERE id = ?`
+      )
       .get(channelId) as
-      | { id: number; name: string; category: string; topic_prompt: string; host_one_name: string; host_one_voice: string }
+      | {
+          id: number;
+          slug: string;
+          name: string;
+          category: string;
+          format: 'music_mix' | 'podcast_talk';
+          topic_prompt: string;
+          sponsor_name: string | null;
+          dual_host: number;
+          host_one_name: string;
+          host_one_voice: string;
+          host_two_name: string | null;
+        }
       | undefined;
 
     if (!ch) {
-      ws.send(JSON.stringify({ type: 'error', message: 'Radio channel not found for live interview' }));
+      ws.send(JSON.stringify({ type: 'error', message: 'Radio channel not found for live call-in' }));
       ws.close();
       return;
     }
 
-    const baseHourSlot = new Date().toISOString().slice(0, 13) + ':00';
+    const catCtx = getEffectiveCatContext();
+    const baseHourSlot = catCtx.catParts.hourSlotKey;
     const { activeTopic } = resolveActiveChannelTopic(channelId, baseHourSlot, topicId, 0);
-    const topicTitle = activeTopic?.title || ch.name;
-    const topicBrief = activeTopic?.topic_brief || ch.topic_prompt;
-    const presenterVoice = ch.host_one_voice || 'Zephyr';
+    const activeSchedule = findActiveScheduleBlockForChannel(ch.slug, catCtx.catParts.catHour, catCtx.hours);
+
+    const effectiveHostOne = activeSchedule?.hostOneName || ch.host_one_name || 'Chipo Bwalya';
+    const effectiveHostTwo = activeSchedule ? activeSchedule.hostTwoName : ch.dual_host ? ch.host_two_name : null;
+    const topicTitle = activeTopic?.title || activeSchedule?.showTitle || ch.name;
+    const topicBrief = activeTopic?.topic_brief || activeSchedule?.segment1Script || ch.topic_prompt;
+    const hostPersona = pickPresenterPersona(effectiveHostOne);
+    const presenterVoice = hostPersona?.voice || ch.host_one_voice || 'Zephyr';
+
+    const playingTrack = trackId
+      ? (db
+          .prepare(
+            `SELECT t.title, t.genre, a.name as artist_name, a.city as artist_city
+             FROM tracks t JOIN artists a ON a.id = t.artist_id WHERE t.id = ?`
+          )
+          .get(trackId) as
+          | { title: string; genre: string | null; artist_name: string; artist_city: string }
+          | undefined)
+      : undefined;
+
+    // Immediately inform client studio line is ringing while presenter picks up
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(
+        JSON.stringify({
+          type: 'ringing',
+          presenterName: effectiveHostOne,
+          hostTwoName: effectiveHostTwo,
+          stationName: ch.name,
+          topicTitle,
+          catTimeStr: catCtx.clockSnapshot.catTimeStr,
+        })
+      );
+    }
+
+    const isInvitedStudioGuest = Boolean(validInvite);
+    const showLineContext =
+      ch.format === 'music_mix'
+        ? `Currently playing softly in the studio background: "${playingTrack?.title || 'Zed Sunset Groove'}" by ${playingTrack?.artist_name || 'Zambian Collective'} (${playingTrack?.artist_city || 'Lusaka'}).`
+        : `Current Hour's Show: "${topicTitle}"\nBriefing: ${topicBrief}`;
+
+    const coHostLine = effectiveHostTwo
+      ? `You are co-hosting the studio desk with ${effectiveHostTwo} (speak primarily as ${effectiveHostOne} while occasionally passing warm nods to ${effectiveHostTwo}).`
+      : '';
 
     const liveAi = getLiveAiClient();
     liveSession = await liveAi.live.connect({
@@ -5776,24 +8322,29 @@ async function attachLiveInterviewWebSocket(wss: WebSocketServer, ws: WebSocket,
         },
         inputAudioTranscription: {},
         outputAudioTranscription: {},
-        systemInstruction: `You are ${ch.host_one_name}, the energetic, thoughtful AI Radio & Podcast Presenter hosting "${ch.name}" (${ch.category}) on Zoin Radio in Zambia.
-You are conducting a LIVE interactive one-on-one broadcast interview with your tuned-in guest named "${guestName}".
-Current Hour's Admin-Posted Topic: "${topicTitle}"
-Briefing: ${topicBrief}
-Rules:
-1. You are ALWAYS the radio presenter/interviewer; "${guestName}" is your live interviewee.
-2. Keep each spoken turn concise (25-55 words), natural, conversational, warm, and focused on asking sharp follow-up questions or reacting authentically to what "${guestName}" shares.
-3. Never read stage directions or JSON aloud.`,
+        systemInstruction: `You are ${effectiveHostOne}, the warm, charismatic, quick-witted Zambian FM radio presenter hosting "${ch.name}" (${ch.category}) live on Zoin Radio${ch.sponsor_name ? `, powered by ${ch.sponsor_name}` : ''}.
+${coHostLine}
+Synchronized Lusaka Time (CAT UTC+2): ${catCtx.clockSnapshot.catTimeStr} (${catCtx.clockSnapshot.currentBlock.daypart}).
+You just picked up Studio Line 1 for a live on-air call with ${isInvitedStudioGuest ? 'invited studio guest' : 'listener caller'} "${guestName}" while the station broadcast plays softly in the background.
+${showLineContext}
+Studio Broadcast Rules:
+1. Sound completely natural, friendly, and broadcast-ready—pick up the call like a pro Lusaka radio host ("Caller on line one, you're live on ${ch.name}! Welcome ${guestName}!").
+2. Keep turns punchy and conversational (15-40 words) so dialogue flows smoothly back and forth without long monologues.
+3. Address "${guestName}" naturally by name, honor live shout-outs or song requests right away on air, and whenever doing a time check or shout-out use ONLY exact Lusaka CAT time "${catCtx.clockSnapshot.catTimeStr}".
+4. If "${guestName}" interrupts or jumps in, stop gracefully and respond directly to what they just said. Never speak markdown, brackets, or JSON.`,
       },
       callbacks: {
         onopen: () => {
           if (!closed && ws.readyState === WebSocket.OPEN) {
+            const latestCat = getEffectiveCatContext();
             ws.send(
               JSON.stringify({
                 type: 'ready',
-                presenterName: ch.host_one_name,
+                presenterName: effectiveHostOne,
+                hostTwoName: effectiveHostTwo,
                 presenterVoice,
                 topicTitle,
+                catTimeStr: latestCat.clockSnapshot.catTimeStr,
               })
             );
           }
@@ -5838,7 +8389,7 @@ Rules:
         },
         onerror: (e: unknown) => {
           if (!closed && ws.readyState === WebSocket.OPEN) {
-            const msg = e instanceof Error ? e.message : 'Gemini Live interview connection error';
+            const msg = e instanceof Error ? e.message : 'Live studio connection interrupted';
             ws.send(JSON.stringify({ type: 'error', message: msg }));
           }
         },
@@ -5851,14 +8402,17 @@ Rules:
       },
     });
 
-    // Prompt the AI Presenter to open the interview immediately when guest goes live
+    // Trigger natural call pickup greeting immediately once line connects
+    const liveCatNow = getEffectiveCatContext();
     liveSession.sendClientContent({
       turns: [
         {
           role: 'user',
           parts: [
             {
-              text: `Guest "${guestName}" just tuned in live on the studio mic for "${topicTitle}". Welcome them warmly to ${ch.name} and ask your opening interview question.`,
+              text: isInvitedStudioGuest
+                ? `Studio line 1 just connected for invited guest "${guestName}" on "${topicTitle}" at ${liveCatNow.clockSnapshot.catTimeStr}. Pick up the call warmly, welcome them live onto ${ch.name}, and invite their opening perspective.`
+                : `Studio line 1 is ringing and listener "${guestName}" is calling in live on ${ch.name} at ${liveCatNow.clockSnapshot.catTimeStr}. Pick up the call smoothly on air ("Caller on the line — you're live on ${ch.name}!"), welcome "${guestName}" by name, and ask who they want to shout out or what's on their mind!`,
             },
           ],
         },
@@ -5869,13 +8423,48 @@ Rules:
     ws.on('message', (rawData) => {
       if (closed || !liveSession) return;
       try {
-        const msg = JSON.parse(rawData.toString()) as { type?: string; data?: string; text?: string };
+        const msg = JSON.parse(rawData.toString()) as { type?: string; data?: string; text?: string; ts?: number };
+        if (msg.type === 'ping') {
+          if (ws.readyState === WebSocket.OPEN) {
+            const pingCat = getEffectiveCatContext();
+            ws.send(
+              JSON.stringify({
+                type: 'pong',
+                ts: msg.ts,
+                catTimeStr: pingCat.clockSnapshot.catTimeStr,
+              })
+            );
+          }
+          return;
+        }
         if (msg.type === 'audio' && msg.data) {
           liveSession.sendRealtimeInput({
             audio: {
               data: msg.data,
               mimeType: 'audio/pcm;rate=16000',
             },
+          });
+        } else if (msg.type === 'shoutout' && msg.text?.trim()) {
+          const shout = msg.text.trim().slice(0, 180);
+          if (authedUser) {
+            db.prepare(`INSERT INTO radio_shoutouts (user_id, message, status) VALUES (?, ?, 'aired')`).run(
+              authedUser.id,
+              shout
+            );
+          }
+          const shoutCat = getEffectiveCatContext();
+          liveSession.sendClientContent({
+            turns: [
+              {
+                role: 'user',
+                parts: [
+                  {
+                    text: `[LIVE ON-AIR SHOUT-OUT at ${shoutCat.clockSnapshot.catTimeStr}] ${guestName} says: "${shout}". Read this shout-out enthusiastically on air right now with the exact ${shoutCat.clockSnapshot.catTimeStr} time check!`,
+                  },
+                ],
+              },
+            ],
+            turnComplete: true,
           });
         } else if (msg.type === 'text' && msg.text?.trim()) {
           liveSession.sendClientContent({
@@ -5900,8 +8489,115 @@ Rules:
     closed = true;
     try {
       if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'error', message: err instanceof Error ? err.message : 'Unable to start Gemini Live studio' }));
+        ws.send(
+          JSON.stringify({
+            type: 'error',
+            message: err instanceof Error ? err.message : 'Unable to connect to live studio line',
+          })
+        );
       }
+      ws.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function attachBrandLiveStreamWebSocket(ws: WebSocket, rawUrl: string) {
+  try {
+    const url = new URL(rawUrl, 'http://localhost');
+    const streamId = Number(url.searchParams.get('streamId') || 0);
+    const roleParam = url.searchParams.get('role') === 'broadcaster' ? 'broadcaster' : 'viewer';
+    const token = url.searchParams.get('token')?.trim() || '';
+    const authedUser = token ? getUserByToken(token) : undefined;
+
+    const stream = db.prepare('SELECT id, brand_user_id, status FROM brand_live_streams WHERE id = ?').get(streamId) as
+      | { id: number; brand_user_id: number; status: string }
+      | undefined;
+
+    if (!stream) {
+      ws.send(JSON.stringify({ type: 'error', message: 'Live stream not found.' }));
+      ws.close();
+      return;
+    }
+
+    const canBroadcast =
+      roleParam === 'broadcaster' &&
+      Boolean(authedUser && (authedUser.role === 'admin' || authedUser.id === stream.brand_user_id));
+
+    const effectiveRole: 'viewer' | 'broadcaster' = canBroadcast ? 'broadcaster' : 'viewer';
+    let room = liveStreamRooms.get(streamId);
+    if (!room) {
+      room = new Set<LiveStreamRoomParticipant>();
+      liveStreamRooms.set(streamId, room);
+    }
+
+    const participant: LiveStreamRoomParticipant = {
+      ws,
+      role: effectiveRole,
+      userId: authedUser?.id ?? null,
+    };
+    room.add(participant);
+    syncRoomViewerCountToDb(streamId);
+
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(
+        JSON.stringify({
+          type: 'connected',
+          streamId,
+          role: effectiveRole,
+          status: stream.status,
+          viewerCount: getLiveRoomViewerCount(streamId),
+        })
+      );
+    }
+
+    ws.on('message', (raw) => {
+      try {
+        const msg = JSON.parse(raw.toString()) as {
+          type?: string;
+          dataUrl?: string;
+          status?: LiveStreamStatus;
+        };
+        if (msg.type === 'ping' && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'pong', viewerCount: getLiveRoomViewerCount(streamId) }));
+          return;
+        }
+        if (
+          effectiveRole === 'broadcaster' &&
+          msg.type === 'camera_frame' &&
+          typeof msg.dataUrl === 'string' &&
+          msg.dataUrl.startsWith('data:image/') &&
+          msg.dataUrl.length < 320_000
+        ) {
+          broadcastToLiveStreamRoom(
+            streamId,
+            {
+              type: 'camera_frame',
+              streamId,
+              dataUrl: msg.dataUrl,
+              ts: Date.now(),
+            },
+            ws
+          );
+        }
+      } catch {
+        // ignore malformed frames
+      }
+    });
+
+    ws.on('close', () => {
+      const currentRoom = liveStreamRooms.get(streamId);
+      if (currentRoom) {
+        currentRoom.delete(participant);
+        if (currentRoom.size === 0) {
+          liveStreamRooms.delete(streamId);
+        }
+      }
+      syncRoomViewerCountToDb(streamId);
+    });
+  } catch {
+    try {
       ws.close();
     } catch {
       // ignore
@@ -5953,11 +8649,16 @@ async function startServer() {
   });
 
   const liveWss = new WebSocketServer({ noServer: true });
+  const brandStreamWss = new WebSocketServer({ noServer: true });
   httpServer.on('upgrade', (request, socket, head) => {
     const reqUrl = request.url || '';
     if (reqUrl.startsWith('/ws/radio-live-interview')) {
       liveWss.handleUpgrade(request, socket, head, (ws) => {
         void attachLiveInterviewWebSocket(liveWss, ws, reqUrl);
+      });
+    } else if (reqUrl.startsWith('/ws/brand-live-stream')) {
+      brandStreamWss.handleUpgrade(request, socket, head, (ws) => {
+        attachBrandLiveStreamWebSocket(ws, reqUrl);
       });
     }
   });

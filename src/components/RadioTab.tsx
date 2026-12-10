@@ -14,18 +14,29 @@ import {
   MicOff,
   Newspaper,
   Pause,
+  PhoneOff,
   Play,
   Radio,
+  RefreshCw,
   Send,
   SkipBack,
   SkipForward,
   Sparkles,
   Users,
+  Volume1,
+  Volume2,
+  VolumeX,
   Wifi,
+  WifiOff,
   PhoneCall,
   ExternalLink,
+  ShieldCheck,
+  ChevronUp,
+  X,
 } from 'lucide-react';
 import { BootstrapResponse, RadioAdvert, RadioChannel, Track } from '../types';
+import { normalizeCanonicalGenre } from '../../shared/musicGenres';
+import { reportNetworkDisruption, reportNetworkRecovered } from '../hooks/usePWAInstall';
 
 export interface RadioPlaybackSnapshot {
   isPlaying: boolean;
@@ -65,6 +76,20 @@ interface RadioTabProps {
 interface HeartBurst {
   id: number;
   leftPct: number;
+}
+
+interface RisingGbuzzBubble {
+  id: number;
+  sx: number;
+  sy: number;
+  ex: number;
+  ey: number;
+  sway1: number;
+  sway2: number;
+  sizePx: number;
+  durationMs: number;
+  hasGbuzz: boolean;
+  isBurst: boolean;
 }
 
 interface PodcastEpisodeState {
@@ -143,6 +168,34 @@ function floatToInt16Base64(float32: Float32Array): string {
   return btoa(binary);
 }
 
+function resampleFloatTo16kBase64(float32: Float32Array, srcSampleRate: number): string {
+  if (!srcSampleRate || srcSampleRate === 16000) {
+    return floatToInt16Base64(float32);
+  }
+  const ratio = srcSampleRate / 16000;
+  const targetLen = Math.max(1, Math.round(float32.length / ratio));
+  const downsampled = new Float32Array(targetLen);
+  for (let i = 0; i < targetLen; i += 1) {
+    const pos = i * ratio;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const s0 = float32[idx] ?? 0;
+    const s1 = float32[Math.min(idx + 1, float32.length - 1)] ?? s0;
+    downsampled[i] = s0 + (s1 - s0) * frac;
+  }
+  return floatToInt16Base64(downsampled);
+}
+
+function computeRmsLevel(float32: Float32Array): number {
+  if (float32.length === 0) return 0;
+  let sum = 0;
+  for (let i = 0; i < float32.length; i += 1) {
+    sum += float32[i] * float32[i];
+  }
+  const rms = Math.sqrt(sum / float32.length);
+  return Math.min(100, Math.round(rms * 380));
+}
+
 function pcm24kBase64ToFloat32(base64: string): Float32Array {
   const binary = atob(base64);
   const bytes = new Uint8Array(binary.length);
@@ -193,6 +246,7 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
   const [minuteProgressSec, setMinuteProgressSec] = useState(0);
   const [trackOffset, setTrackOffset] = useState(0);
   const [deckIndex, setDeckIndex] = useState(0);
+  const [adGalleryTick, setAdGalleryTick] = useState(0);
   const [tickerPaused, setTickerPaused] = useState(false);
   const [claimingId, setClaimingId] = useState<number | null>(null);
   const [claimedLocalIds, setClaimedLocalIds] = useState<Record<number, boolean>>({});
@@ -216,14 +270,49 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
   const [likePending, setLikePending] = useState(false);
   const [heartBursts, setHeartBursts] = useState<HeartBurst[]>([]);
 
+  // Rising GBuzz bubbles -> top-right real-time accumulation collector orb
+  const autoEarnBarRef = useRef<HTMLDivElement | null>(null);
+  const collectorBubbleRef = useRef<HTMLButtonElement | null>(null);
+  const [risingBubbles, setRisingBubbles] = useState<RisingGbuzzBubble[]>([]);
+  const [absorbedBubbleCount, setAbsorbedBubbleCount] = useState(0);
+  const [absorbPulseKey, setAbsorbPulseKey] = useState(0);
+  const [pendingEarnedOffset, setPendingEarnedOffset] = useState(0);
+  const bubbleIdSeqRef = useRef(1);
+  const bubbleTimersRef = useRef<number[]>([]);
+
+  // Interactive Live AI Presenter Dialogue State (available across ALL music & podcast channels)
+  const [presenterChatLog, setPresenterChatLog] = useState<
+    Array<{
+      id: number;
+      speaker: 'listener' | 'presenter';
+      author: string;
+      text: string;
+      audioBase64?: string;
+      actionNote?: string | null;
+    }>
+  >([]);
+  const [presenterMessageText, setPresenterMessageText] = useState('');
+  const [presenterSending, setPresenterSending] = useState(false);
+
   // Live AI-Interview-Guest Studio State
-  const [guestName, setGuestName] = useState<string>(user?.display_name || 'Guest');
+  const [guestName, setGuestName] = useState<string>(user?.display_name || 'Listener');
   const [liveInterviewActive, setLiveInterviewActive] = useState(false);
   const [liveInterviewConnecting, setLiveInterviewConnecting] = useState(false);
   const [liveStatusText, setLiveStatusText] = useState<string | null>(null);
   const [interviewReplyText, setInterviewReplyText] = useState('');
   const [interviewSending, setInterviewSending] = useState(false);
   const [interviewLog, setInterviewLog] = useState<InterviewTurnEntry[]>([]);
+  const [callOverlayOpen, setCallOverlayOpen] = useState(false);
+  const [callPhase, setCallPhase] = useState<'idle' | 'ringing' | 'on_air' | 'reconnecting' | 'error'>('idle');
+  const [callStartedAtMs, setCallStartedAtMs] = useState<number | null>(null);
+  const [callElapsedSec, setCallElapsedSec] = useState(0);
+  const [micMuted, setMicMuted] = useState(false);
+  const [micLevel, setMicLevel] = useState(0);
+  const [bgRadioVol, setBgRadioVol] = useState<number>(0.14);
+  const [hostSpeaking, setHostSpeaking] = useState(false);
+  const [liveCallError, setLiveCallError] = useState<string | null>(null);
+  const [liveShoutoutInput, setLiveShoutoutInput] = useState('');
+  const [liveShoutouts, setLiveShoutouts] = useState<string[]>(() => show?.shoutouts || []);
   const [invitedGuest, setInvitedGuest] = useState<{
     channelId: number;
     channelName: string;
@@ -271,6 +360,141 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
     activeChannel?.interactionMode ||
     'ai_dual';
 
+  const [showClockPanel, setShowClockPanel] = useState(false);
+
+  // Sync Lusaka CAT clock cleanly against serverTimeIso & admin broadcast_cat_hour_override
+  const syncAnchorRef = useRef<{ serverMs: number; clientMs: number }>({
+    serverMs: data.serverTimeIso ? Date.parse(data.serverTimeIso) || Date.now() : Date.now(),
+    clientMs: Date.now(),
+  });
+  const lastHourRolloverRefreshRef = useRef<number>(0);
+
+  useEffect(() => {
+    const parsed = data.serverTimeIso ? Date.parse(data.serverTimeIso) : NaN;
+    if (Number.isFinite(parsed)) {
+      syncAnchorRef.current = { serverMs: parsed, clientMs: Date.now() };
+    }
+  }, [data.serverTimeIso]);
+
+  const [syncedUtcMs, setSyncedUtcMs] = useState<number>(() =>
+    data.serverTimeIso ? Date.parse(data.serverTimeIso) || Date.now() : Date.now()
+  );
+
+  useEffect(() => {
+    const tick = () => {
+      const anchor = syncAnchorRef.current;
+      setSyncedUtcMs(anchor.serverMs + (Date.now() - anchor.clientMs));
+    };
+    tick();
+    const id = window.setInterval(tick, 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const catHourOverride = data.broadcast24h?.catHourOverride ?? null;
+  const {
+    syncedCatHour,
+    syncedCatMinute,
+    syncedSecondsIntoHour,
+    syncedCatTimeStr,
+    syncedCatClockFullStr,
+  } = useMemo(() => {
+    const catDate = new Date(syncedUtcMs + 2 * 3600_000);
+    const actualHour = catDate.getUTCHours();
+    const hour =
+      typeof catHourOverride === 'number' &&
+      Number.isInteger(catHourOverride) &&
+      catHourOverride >= 0 &&
+      catHourOverride <= 23
+        ? catHourOverride
+        : actualHour;
+    const minute = catDate.getUTCMinutes();
+    const second = catDate.getUTCSeconds();
+    return {
+      syncedCatHour: hour,
+      syncedCatMinute: minute,
+      syncedSecondsIntoHour: minute * 60 + second,
+      syncedCatTimeStr: `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')} CAT`,
+      syncedCatClockFullStr: `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}:${String(second).padStart(2, '0')} CAT`,
+    };
+  }, [syncedUtcMs, catHourOverride]);
+
+  useEffect(() => {
+    setLiveShoutouts((prev) => {
+      const serverList = show?.shoutouts || [];
+      const merged = [...prev];
+      for (const s of serverList) {
+        if (!merged.some((m) => m.startsWith(s))) {
+          merged.push(s);
+        }
+      }
+      return merged.slice(0, 12);
+    });
+  }, [show?.shoutouts]);
+
+  useEffect(() => {
+    if (callPhase !== 'on_air' || !callStartedAtMs) {
+      if (callPhase === 'idle') setCallElapsedSec(0);
+      return;
+    }
+    const tickCall = () => {
+      setCallElapsedSec(Math.max(0, Math.floor((Date.now() - callStartedAtMs) / 1000)));
+    };
+    tickCall();
+    const id = window.setInterval(tickCall, 1000);
+    return () => window.clearInterval(id);
+  }, [callPhase, callStartedAtMs]);
+
+  // Automatically refresh bootstrap when Lusaka CAT crosses an hour boundary (:00)
+  useEffect(() => {
+    if (catHourOverride !== null) return;
+    const serverHour = data.broadcast24h?.currentCatHour;
+    if (typeof serverHour !== 'number' || serverHour === syncedCatHour) return;
+    const now = Date.now();
+    if (now - lastHourRolloverRefreshRef.current > 15_000) {
+      lastHourRolloverRefreshRef.current = now;
+      onRefresh();
+    }
+  }, [catHourOverride, data.broadcast24h?.currentCatHour, syncedCatHour, onRefresh]);
+
+  const getSyncedChannelScheduleBlock = (channelSlug: string) => {
+    const b24 = data.broadcast24h;
+    if (!b24) return null;
+    const channelHours = b24.hours.filter((h) => h.channelSlug === channelSlug);
+    if (channelHours.length === 0) return b24.currentHourBlock;
+    const exactCurrent = channelHours.find((h) => h.hourIndex === syncedCatHour);
+    if (exactCurrent) return exactCurrent;
+    const pastOrNow = channelHours.filter((h) => h.hourIndex <= syncedCatHour);
+    return pastOrNow.length > 0
+      ? pastOrNow[pastOrNow.length - 1]
+      : channelHours[syncedCatHour % channelHours.length];
+  };
+
+  const activeCatScheduleBlock = useMemo(() => {
+    const b24 = data.broadcast24h;
+    if (!b24) return null;
+    if (!activeChannel) return b24.currentHourBlock;
+    return getSyncedChannelScheduleBlock(activeChannel.slug);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [data.broadcast24h, activeChannel?.slug, syncedCatHour]);
+
+  const isChannelLiveNow = Boolean(
+    activeCatScheduleBlock && activeCatScheduleBlock.hourIndex === syncedCatHour
+  );
+
+  const activeClockSlice = useMemo(() => {
+    const clock = data.broadcast24h?.sixtyMinClock;
+    if (!clock || clock.length === 0) return null;
+    let idx = 0;
+    if (syncedCatMinute < 14) idx = 0;
+    else if (syncedCatMinute === 14) idx = 1;
+    else if (syncedCatMinute < 29) idx = 2;
+    else if (syncedCatMinute === 29) idx = 3;
+    else if (syncedCatMinute < 44) idx = 4;
+    else if (syncedCatMinute === 44) idx = 5;
+    else idx = 6;
+    return clock[Math.min(idx, clock.length - 1)] || clock[0];
+  }, [data.broadcast24h?.sixtyMinClock, syncedCatMinute]);
+
   const audioCtxRef = useRef<AudioContext | null>(null);
   const musicGainRef = useRef<GainNode | null>(null);
   const beatTimerRef = useRef<number | null>(null);
@@ -293,6 +517,22 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
   const livePlayCtxRef = useRef<AudioContext | null>(null);
   const liveNextStartRef = useRef<number>(0);
   const liveSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
+  const micMutedRef = useRef<boolean>(false);
+  const bgRadioVolRef = useRef<number>(bgRadioVol);
+  const callActiveRef = useRef<boolean>(false);
+  const intentionalCallEndRef = useRef<boolean>(false);
+  const liveRingingStopRef = useRef<(() => void) | null>(null);
+  const wsPingTimerRef = useRef<number | null>(null);
+  const lastPongAtRef = useRef<number>(0);
+  const trackStallTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    micMutedRef.current = micMuted;
+  }, [micMuted]);
+
+  useEffect(() => {
+    bgRadioVolRef.current = bgRadioVol;
+  }, [bgRadioVol]);
 
   useEffect(() => {
     activeChannelIdRef.current = activeChannel?.id ?? null;
@@ -304,7 +544,7 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
 
   useEffect(() => {
     if (user?.display_name) {
-      setGuestName((prev) => (prev === 'Guest' || !prev.trim() ? user.display_name : prev));
+      setGuestName((prev) => (prev === 'Listener' || prev === 'Guest' || !prev.trim() ? user.display_name : prev));
     }
   }, [user?.display_name]);
 
@@ -400,11 +640,24 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
     return ordered;
   }, [data.tracks, data.radio.playlistQueue]);
 
+  useEffect(() => {
+    setTrackOffset(0);
+  }, [data.radio.musicSchedule?.anchorEpochSec]);
+
+  const scheduledBaseIdx = useMemo(() => {
+    if (!rotationTracks.length) return 0;
+    const schedId = data.radio.musicSchedule?.currentTrackId;
+    if (schedId) {
+      const idx = rotationTracks.findIndex((t) => t.id === schedId);
+      if (idx >= 0) return idx;
+    }
+    return Math.floor((syncedSecondsIntoHour % 1800) / 180) % rotationTracks.length;
+  }, [rotationTracks, data.radio.musicSchedule?.currentTrackId, syncedSecondsIntoHour]);
+
   const activeTrack = useMemo(() => {
     if (!rotationTracks.length) return null;
-    const baseIdx = Math.floor((data.secondsIntoHour % 1800) / 180) % rotationTracks.length;
-    return rotationTracks[(baseIdx + trackOffset + rotationTracks.length) % rotationTracks.length];
-  }, [data.secondsIntoHour, rotationTracks, trackOffset]);
+    return rotationTracks[(scheduledBaseIdx + trackOffset + rotationTracks.length) % rotationTracks.length];
+  }, [scheduledBaseIdx, rotationTracks, trackOffset]);
 
   const currentTitle = isPodcastChannel
     ? episodeInfo?.title || displayedTopic?.title || activeChannel?.name || 'Zoin Radio'
@@ -448,9 +701,75 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
     onSnapshotChange,
   ]);
 
+  const getAdvertGalleryImages = (ad: RadioAdvert): string[] => {
+    const urls: string[] = [];
+    const pushUnique = (u?: string | null) => {
+      const cleaned = typeof u === 'string' ? u.trim() : '';
+      if (cleaned && !urls.includes(cleaned)) urls.push(cleaned);
+    };
+    pushUnique(ad.imageUrl);
+    for (const g of ad.galleryImageUrls || []) pushUnique(g);
+    return urls;
+  };
+
+  const scoreAdvertForTrack = (
+    ad: RadioAdvert,
+    track: Track | null
+  ): { score: number; matchedLabel: string | null } => {
+    if (!track) return { score: 0, matchedLabel: null };
+    const trackGenre = (track.genre || '').trim();
+    const trackNorm = trackGenre ? normalizeCanonicalGenre(trackGenre) : '';
+    const trackLower = trackGenre.toLowerCase();
+    const genres = ad.matchedGenres || [];
+    let score = 0;
+    let matchedLabel: string | null = null;
+
+    if (trackGenre) {
+      for (const g of genres) {
+        const gNorm = normalizeCanonicalGenre(g);
+        if (gNorm === trackNorm || g.toLowerCase() === trackLower) {
+          score += 100;
+          matchedLabel = g;
+          break;
+        }
+      }
+    }
+
+    const corpus = `${ad.musicCorrelationNote || ''} ${ad.title} ${ad.body} ${ad.brandName}`.toLowerCase();
+    const keywords = `${track.title || ''} ${track.artist_name || ''} ${trackGenre}`
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((w) => w.length >= 4);
+    for (const kw of keywords) {
+      if (corpus.includes(kw)) {
+        score += 15;
+        if (!matchedLabel) matchedLabel = trackGenre || track.title || null;
+      }
+    }
+
+    if (score === 0 && genres.length === 0) {
+      score = 5;
+    }
+    return { score, matchedLabel };
+  };
+
+  const correlatedAdverts = useMemo(() => {
+    const raw = data.radio.adverts || [];
+    if (isPodcastChannel || !activeTrack) {
+      return raw.map((ad) => ({ advert: ad, score: 0, matchedLabel: null as string | null }));
+    }
+    return raw
+      .map((ad, origIdx) => {
+        const { score, matchedLabel } = scoreAdvertForTrack(ad, activeTrack);
+        return { advert: ad, score, matchedLabel, origIdx };
+      })
+      .sort((a, b) => (b.score !== a.score ? b.score - a.score : a.origIdx - b.origIdx))
+      .map(({ advert, score, matchedLabel }) => ({ advert, score, matchedLabel }));
+  }, [data.radio.adverts, isPodcastChannel, activeTrack]);
+
   // Build Cover-Flow deck strictly matching station type:
   // - Podcast-only channels show ONLY Channel/Topic Themed Cover + Advert Spots (zero regular song covers)
-  // - Zoin Live Music Mix shows Song Album Covers + Advert Spots
+  // - Zoin Live Music Mix shows Song Album Covers + Music-Correlated Advert Spots
   const coverDeck: CoverDeckSlide[] = useMemo(() => {
     const items: CoverDeckSlide[] = [];
     if (isPodcastChannel && activeChannel) {
@@ -485,17 +804,30 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
         accent: activeTrack.accent_color || '#FB923C',
       });
     }
-    const adverts = data.radio.adverts || [];
-    for (const ad of adverts) {
-      items.push({ kind: 'advert', advert: ad });
+    for (const item of correlatedAdverts) {
+      items.push({ kind: 'advert', advert: item.advert });
     }
     return items;
-  }, [isPodcastChannel, activeChannel, effectiveInteractionMode, episodeInfo, displayedTopic, activeTrack, data.radio.adverts]);
+  }, [isPodcastChannel, activeChannel, effectiveInteractionMode, episodeInfo, displayedTopic, activeTrack, correlatedAdverts]);
 
   const safeDeckIdx = coverDeck.length > 0 ? ((deckIndex % coverDeck.length) + coverDeck.length) % coverDeck.length : 0;
   const activeSlide = coverDeck[safeDeckIdx] || null;
   const prevSlide = coverDeck.length > 1 ? coverDeck[(safeDeckIdx - 1 + coverDeck.length) % coverDeck.length] : null;
   const nextSlide = coverDeck.length > 1 ? coverDeck[(safeDeckIdx + 1) % coverDeck.length] : null;
+
+  useEffect(() => {
+    setAdGalleryTick(0);
+  }, [safeDeckIdx]);
+
+  useEffect(() => {
+    if (radioView !== 'playing' || activeSlide?.kind !== 'advert') return;
+    const gallery = getAdvertGalleryImages(activeSlide.advert);
+    if (gallery.length <= 1) return;
+    const timer = window.setInterval(() => {
+      setAdGalleryTick((prev) => prev + 1);
+    }, 3600);
+    return () => window.clearInterval(timer);
+  }, [radioView, activeSlide]);
 
   useEffect(() => {
     if (activeSlide?.kind !== 'advert') return;
@@ -537,12 +869,167 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
   useEffect(() => {
     if (coverDeck.length <= 1 || radioView !== 'playing') return;
     if (isPodcastChannel && podcastStage === 'commercial') return;
-    const ms = isPodcastChannel ? 14000 : 9000;
+    const activeGalleryLen =
+      activeSlide?.kind === 'advert' ? getAdvertGalleryImages(activeSlide.advert).length : 1;
+    const ms = isPodcastChannel
+      ? 14000
+      : activeSlide?.kind === 'advert' && activeGalleryLen > 1
+      ? Math.max(9000, Math.min(18000, activeGalleryLen * 3600))
+      : 9000;
     const id = window.setInterval(() => {
       setDeckIndex((prev) => (prev + 1) % coverDeck.length);
     }, ms);
     return () => window.clearInterval(id);
-  }, [coverDeck.length, radioView, isPodcastChannel, podcastStage]);
+  }, [coverDeck.length, radioView, isPodcastChannel, podcastStage, activeSlide]);
+
+  const storedTotalGbuzz = useMemo(() => {
+    const main = Number(user?.main_gbuzz_balance || 0);
+    const campaignSum = (data.userData?.campaignBalances || []).reduce(
+      (acc, b) => acc + Number(b.gbuzz_balance || 0),
+      0
+    );
+    return main + campaignSum;
+  }, [user?.main_gbuzz_balance, data.userData?.campaignBalances]);
+
+  const sessionUserIdRef = useRef<number | null>(user?.id ?? null);
+  const sessionBaselineRef = useRef<number | null>(null);
+  useEffect(() => {
+    const currentUserId = user?.id ?? null;
+    if (sessionUserIdRef.current !== currentUserId) {
+      sessionUserIdRef.current = currentUserId;
+      sessionBaselineRef.current = storedTotalGbuzz;
+      setAbsorbedBubbleCount(0);
+      setPendingEarnedOffset(0);
+      return;
+    }
+    if (sessionBaselineRef.current === null) {
+      sessionBaselineRef.current = storedTotalGbuzz;
+    }
+  }, [user?.id, storedTotalGbuzz]);
+
+  const prevStoredTotalRef = useRef(storedTotalGbuzz);
+  useEffect(() => {
+    const prev = prevStoredTotalRef.current;
+    if (storedTotalGbuzz > prev) {
+      const gained = storedTotalGbuzz - prev;
+      setPendingEarnedOffset((curr) => Math.max(0, curr - gained));
+    } else if (storedTotalGbuzz < prev) {
+      setPendingEarnedOffset(0);
+      sessionBaselineRef.current = storedTotalGbuzz;
+      setAbsorbedBubbleCount(0);
+    }
+    prevStoredTotalRef.current = storedTotalGbuzz;
+  }, [storedTotalGbuzz]);
+
+  const canCreditRealGbuzz = Boolean(
+    user &&
+      user.phone_verified === 1 &&
+      activeJuzzupBalances.length > 0 &&
+      (data.userData?.dailyUsage.radioMinsToday || 0) < dailyMinCap
+  );
+  const canCreditRealGbuzzRef = useRef(canCreditRealGbuzz);
+  canCreditRealGbuzzRef.current = canCreditRealGbuzz;
+
+  const liveMinuteFractionGbuzz =
+    isPlaying && autoEarnEnabled && canCreditRealGbuzz ? (minuteProgressSec / 60) * gbuzzPerMin : 0;
+
+  const realtimeGbuzzTotal = storedTotalGbuzz + pendingEarnedOffset + liveMinuteFractionGbuzz;
+  const sessionBaseline = sessionBaselineRef.current ?? storedTotalGbuzz;
+  const sessionGbuzzIncrease = Math.max(0, realtimeGbuzzTotal - sessionBaseline);
+  const collectorFillPct =
+    canCreditRealGbuzz && sessionGbuzzIncrease > 0.001 && absorbedBubbleCount > 0
+      ? Math.min(100, Math.max(10, Math.round((sessionGbuzzIncrease / Math.max(gbuzzPerMin * 2.5, 1)) * 100)))
+      : 0;
+
+  const spawnGbuzzBubbles = (count = 1, isBurst = false) => {
+    if (typeof window === 'undefined') return;
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+
+    const sourceEl = autoEarnBarRef.current;
+    const targetEl = collectorBubbleRef.current;
+    if (!sourceEl || !targetEl) return;
+
+    const srcRect = sourceEl.getBoundingClientRect();
+    const tgtRect = targetEl.getBoundingClientRect();
+    if (srcRect.width <= 0 || tgtRect.width <= 0) return;
+
+    const collectorCenterX = tgtRect.left + tgtRect.width / 2;
+    const collectorCenterY = tgtRect.top + tgtRect.height / 2;
+    const gbuzzActive = canCreditRealGbuzzRef.current;
+
+    const created: RisingGbuzzBubble[] = [];
+    for (let i = 0; i < count; i += 1) {
+      // Only spawn GBuzz-carrying bubbles when GBuzz is actually increasing;
+      // mix in ambient empty bubbles (~34%) that miss the collector orb, and 100% empty misses when not earning GBuzz.
+      const hasGbuzz = isBurst ? gbuzzActive : gbuzzActive && Math.random() < 0.66;
+      const sizePx = isBurst
+        ? 18 + Math.round(Math.random() * 8)
+        : hasGbuzz
+        ? 14 + Math.round(Math.random() * 9)
+        : 9 + Math.round(Math.random() * 7);
+
+      const sx = srcRect.left + srcRect.width * (0.12 + Math.random() * 0.76) - sizePx / 2;
+      const sy = srcRect.top + 4 + Math.random() * 14 - sizePx / 2;
+
+      let ex = collectorCenterX - sizePx / 2;
+      let ey = collectorCenterY - sizePx / 2;
+
+      if (!hasGbuzz) {
+        // Non-GBuzz bubbles curve past the collector orb (left/above or right/above) and miss it completely
+        const missLeft = Math.random() < 0.74;
+        const missOffsetX = missLeft ? -(58 + Math.random() * 68) : 44 + Math.random() * 28;
+        const missOffsetY = -(42 + Math.random() * 54);
+        ex = collectorCenterX + missOffsetX - sizePx / 2;
+        ey = Math.max(12, collectorCenterY + missOffsetY) - sizePx / 2;
+      }
+
+      const durationMs = isBurst
+        ? 1850 + i * 140
+        : hasGbuzz
+        ? 2550 + Math.round(Math.random() * 850)
+        : 2700 + Math.round(Math.random() * 950);
+      const sway1 = (Math.random() > 0.5 ? 1 : -1) * (18 + Math.round(Math.random() * 24));
+      const sway2 = (Math.random() > 0.5 ? 1 : -1) * (14 + Math.round(Math.random() * 22));
+      const id = bubbleIdSeqRef.current++;
+
+      created.push({
+        id,
+        sx,
+        sy,
+        ex,
+        ey,
+        sway1,
+        sway2,
+        sizePx,
+        durationMs,
+        hasGbuzz,
+        isBurst,
+      });
+
+      if (hasGbuzz) {
+        const arriveTimer = window.setTimeout(() => {
+          setAbsorbedBubbleCount((prev) => (prev >= 48 ? 16 : prev + 1));
+          setAbsorbPulseKey((prev) => prev + 1);
+        }, Math.max(300, durationMs - 110));
+        bubbleTimersRef.current.push(arriveTimer);
+      }
+
+      const cleanupTimer = window.setTimeout(() => {
+        setRisingBubbles((prev) => prev.filter((b) => b.id !== id));
+      }, durationMs + 100);
+
+      bubbleTimersRef.current.push(cleanupTimer);
+    }
+
+    setRisingBubbles((prev) => [...prev.slice(-22), ...created]);
+  };
+
+  useEffect(() => {
+    return () => {
+      bubbleTimersRef.current.forEach((t) => window.clearTimeout(t));
+      bubbleTimersRef.current = [];
+    };
+  }, []);
 
   // Listening minute tracker — earns ONLY while actively streaming AND Auto-Earn is enabled
   useEffect(() => {
@@ -559,6 +1046,20 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isPlaying, autoEarnEnabled, selectedCampId, token]);
+
+  // Emit rising GBuzz bubbles from bottom Auto-Earn bar up to top-right collector bubble
+  useEffect(() => {
+    if (!isPlaying || !autoEarnEnabled || radioView !== 'playing') return;
+    const initialTimer = window.setTimeout(() => spawnGbuzzBubbles(2, false), 180);
+    const streamInterval = window.setInterval(() => {
+      const batch = Math.random() < 0.28 ? 2 : 1;
+      spawnGbuzzBubbles(batch, false);
+    }, 640);
+    return () => {
+      window.clearTimeout(initialTimer);
+      window.clearInterval(streamInterval);
+    };
+  }, [isPlaying, autoEarnEnabled, radioView]);
 
   // Brief station transition chime / commercial bumper (NO regular music tracks in podcast channels)
   const playStudioBumper = (kind: 'commercial' | 'hour_end', onDone?: () => void) => {
@@ -596,22 +1097,89 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
   // Music-channel smooth ducking & playback engine (used ONLY on Zoin Live Music Mix)
   const rampMusicBed = (targetGain: number, durationSec: number, slowTempo: boolean) => {
     slowedBedRef.current = slowTempo;
+    const effectiveGain = callActiveRef.current
+      ? Math.min(targetGain, bgRadioVolRef.current)
+      : targetGain;
     const ctx = audioCtxRef.current;
     const gainNode = musicGainRef.current;
     if (ctx && gainNode) {
       const now = ctx.currentTime;
       gainNode.gain.cancelScheduledValues(now);
       gainNode.gain.setValueAtTime(gainNode.gain.value, now);
-      gainNode.gain.linearRampToValueAtTime(targetGain, now + durationSec);
+      gainNode.gain.linearRampToValueAtTime(effectiveGain, now + durationSec);
     }
-    if (trackAudioRef.current && !musicGainRef.current) {
-      trackAudioRef.current.volume = slowTempo ? 0.16 : 1.0;
+    if (trackAudioRef.current) {
+      trackAudioRef.current.volume = Math.max(0, Math.min(1, effectiveGain));
     }
+  };
+
+  const setBackgroundRadioDuck = (volume01: number) => {
+    const clamped = Math.max(0, Math.min(1, volume01));
+    const isDucked = clamped < 0.99;
+    slowedBedRef.current = isDucked;
+    const ctx = audioCtxRef.current;
+    const gainNode = musicGainRef.current;
+    if (ctx && gainNode) {
+      const now = ctx.currentTime;
+      gainNode.gain.cancelScheduledValues(now);
+      gainNode.gain.setValueAtTime(gainNode.gain.value, now);
+      gainNode.gain.linearRampToValueAtTime(clamped, now + 0.45);
+    }
+    if (trackAudioRef.current) {
+      trackAudioRef.current.volume = clamped;
+    }
+    if (voiceAudioRef.current) {
+      voiceAudioRef.current.volume = clamped;
+    }
+  };
+
+  const playStudioRingtone = () => {
+    if (liveRingingStopRef.current) {
+      liveRingingStopRef.current();
+      liveRingingStopRef.current = null;
+    }
+    let stopped = false;
+    let ringCtx: AudioContext | null = null;
+    let loopTimer: number | null = null;
+    const triggerPulse = () => {
+      if (stopped) return;
+      try {
+        const AudioContextClass =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        if (!ringCtx) ringCtx = new AudioContextClass();
+        if (ringCtx.state === 'suspended') void ringCtx.resume();
+        const now = ringCtx.currentTime;
+        [0, 0.24].forEach((offset) => {
+          if (!ringCtx) return;
+          const osc = ringCtx.createOscillator();
+          const gain = ringCtx.createGain();
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(440, now + offset);
+          gain.gain.setValueAtTime(0.0001, now + offset);
+          gain.gain.linearRampToValueAtTime(0.045, now + offset + 0.03);
+          gain.gain.exponentialRampToValueAtTime(0.0001, now + offset + 0.18);
+          osc.connect(gain);
+          gain.connect(ringCtx.destination);
+          osc.start(now + offset);
+          osc.stop(now + offset + 0.2);
+        });
+      } catch {
+        // ignore ringtone error
+      }
+      loopTimer = window.setTimeout(triggerPulse, 2200);
+    };
+    triggerPulse();
+    liveRingingStopRef.current = () => {
+      stopped = true;
+      if (loopTimer !== null) window.clearTimeout(loopTimer);
+      if (ringCtx) ringCtx.close().catch(() => {});
+    };
   };
 
   const startSynthBed = (ctx: AudioContext, masterGain: GainNode, track: Track | null) => {
     const scale = [261.63, 293.66, 329.63, 392.0, 440.0, 523.25];
-    let step = Math.floor(data.secondsIntoHour) % scale.length;
+    let step = Math.floor(syncedSecondsIntoHour) % scale.length;
     const baseBpm = Math.max(85, Math.min(145, track?.bpm || 108));
     const baseIntervalMs = lowData ? 620 : Math.round(60000 / baseBpm / 2);
 
@@ -642,6 +1210,10 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
       window.clearTimeout(beatTimerRef.current);
       beatTimerRef.current = null;
     }
+    if (trackStallTimerRef.current) {
+      window.clearTimeout(trackStallTimerRef.current);
+      trackStallTimerRef.current = null;
+    }
     if (trackAudioRef.current) {
       trackAudioRef.current.pause();
       trackAudioRef.current = null;
@@ -659,14 +1231,20 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
       void ctx.resume();
     }
 
-    slowedBedRef.current = initialDuck;
+    const initialTargetGain = callActiveRef.current
+      ? bgRadioVolRef.current
+      : initialDuck
+      ? 0.14
+      : 1.0;
+
+    slowedBedRef.current = initialDuck || callActiveRef.current;
     if (!musicGainRef.current) {
       const masterGain = ctx.createGain();
-      masterGain.gain.setValueAtTime(initialDuck ? 0.14 : 1.0, ctx.currentTime);
+      masterGain.gain.setValueAtTime(initialTargetGain, ctx.currentTime);
       masterGain.connect(ctx.destination);
       musicGainRef.current = masterGain;
     } else {
-      musicGainRef.current.gain.setValueAtTime(initialDuck ? 0.14 : 1.0, ctx.currentTime);
+      musicGainRef.current.gain.setValueAtTime(initialTargetGain, ctx.currentTime);
     }
 
     const masterGain = musicGainRef.current;
@@ -680,6 +1258,7 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
       const el = new Audio(streamUrl);
       el.crossOrigin = 'anonymous';
       el.preload = lowData ? 'metadata' : 'auto';
+      el.volume = Math.max(0, Math.min(1, initialTargetGain));
       if (resumeTimeSec > 0.5) {
         el.addEventListener(
           'loadedmetadata',
@@ -695,7 +1274,33 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
           { once: true }
         );
       }
+      const clearStall = () => {
+        if (trackStallTimerRef.current) {
+          window.clearTimeout(trackStallTimerRef.current);
+          trackStallTimerRef.current = null;
+        }
+      };
+      const armStall = () => {
+        clearStall();
+        if (!isPlayingRef.current || trackAudioRef.current !== el) return;
+        trackStallTimerRef.current = window.setTimeout(() => {
+          if (isPlayingRef.current && trackAudioRef.current === el && el.readyState < 3 && !el.paused) {
+            reportNetworkDisruption(
+              'stream_stalled',
+              'Live broadcast audio buffered for more than 4.5 seconds due to weak network speed. Switch to 20k Data Saver or tap Reconnect.'
+            );
+          }
+        }, 4500);
+      };
+      el.onwaiting = armStall;
+      el.onstalled = armStall;
+      el.onplaying = () => {
+        clearStall();
+        reportNetworkRecovered();
+      };
+      el.oncanplay = clearStall;
       el.onended = () => {
+        clearStall();
         if (isPlayingRef.current) {
           setTrackOffset((prev) => prev + 1);
         }
@@ -707,6 +1312,7 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
         // Fallback if already attached or restricted
       }
       el.play().catch(() => {
+        clearStall();
         startSynthBed(ctx, masterGain, track);
       });
       trackAudioRef.current = el;
@@ -719,6 +1325,7 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
   const playVoiceOverMusic = (audioSrc: string, presenterName: string, channelId?: number) => {
     if (!isPlayingRef.current) return;
     if (channelId && activeChannelIdRef.current !== channelId) return;
+    if (callActiveRef.current) return; // Don't clobber an active live caller mic conversation
 
     if (voiceAudioRef.current) {
       voiceAudioRef.current.pause();
@@ -726,6 +1333,7 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
     }
 
     const voiceEl = new Audio(audioSrc);
+    voiceEl.volume = callActiveRef.current ? bgRadioVolRef.current : 1.0;
     voiceAudioRef.current = voiceEl;
 
     voiceEl.onplaying = () => {
@@ -736,13 +1344,45 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
 
     const restoreMusic = () => {
       setIsDuckingForVoice(false);
-      setDjSpokenCaption(null);
-      rampMusicBed(1.0, 1.5, false);
+      rampMusicBed(callActiveRef.current ? bgRadioVolRef.current : 1.0, 1.5, callActiveRef.current);
     };
 
     voiceEl.onended = restoreMusic;
     voiceEl.onerror = restoreMusic;
     voiceEl.play().catch(restoreMusic);
+  };
+
+  // Interactive presenter voice playback: ducks music if playing on music mix, or plays directly cleanly
+  const playInteractivePresenterAudio = (audioBase64: string, presenterName: string) => {
+    if (voiceAudioRef.current) {
+      voiceAudioRef.current.pause();
+      voiceAudioRef.current = null;
+    }
+
+    const voiceEl = new Audio(`data:audio/wav;base64,${audioBase64}`);
+    voiceEl.volume = callActiveRef.current ? Math.max(0.35, bgRadioVolRef.current) : 1.0;
+    voiceAudioRef.current = voiceEl;
+
+    const shouldDuckMusic = isPlayingRef.current && !isPodcastChannel;
+
+    voiceEl.onplaying = () => {
+      setIsDuckingForVoice(true);
+      setActivePresenterLabel(presenterName);
+      if (shouldDuckMusic) {
+        rampMusicBed(0.18, 0.8, true);
+      }
+    };
+
+    const finishVoice = () => {
+      setIsDuckingForVoice(false);
+      if (shouldDuckMusic && isPlayingRef.current) {
+        rampMusicBed(callActiveRef.current ? bgRadioVolRef.current : 1.0, 1.2, callActiveRef.current);
+      }
+    };
+
+    voiceEl.onended = finishVoice;
+    voiceEl.onerror = finishVoice;
+    voiceEl.play().catch(finishVoice);
   };
 
   // Multi-part Podcast Sequence Engine (Part 1 -> Commercial Break w/ Ad Slide -> Part 2 -> Brief Chime -> Next Hourly Topic)
@@ -770,6 +1410,7 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
     if (stage === 'part1') {
       setDeckIndex(0);
       const voiceEl = new Audio(`data:audio/wav;base64,${ep.audioBase64}`);
+      voiceEl.volume = callActiveRef.current ? bgRadioVolRef.current : 1.0;
       voiceAudioRef.current = voiceEl;
       voiceEl.onplaying = () => setIsDuckingForVoice(true);
       const finishPart1 = () => {
@@ -831,6 +1472,7 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
         const adEl = new Audio(
           matchedAd?.audioUrl ? matchedAd.audioUrl : `data:audio/wav;base64,${ep.commercialAudioBase64}`
         );
+        adEl.volume = callActiveRef.current ? bgRadioVolRef.current : 1.0;
         voiceAudioRef.current = adEl;
         adEl.onplaying = () => setIsDuckingForVoice(true);
         adEl.onended = finishCommercial;
@@ -849,6 +1491,7 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
         return;
       }
       const p2El = new Audio(`data:audio/wav;base64,${ep.part2AudioBase64}`);
+      p2El.volume = callActiveRef.current ? bgRadioVolRef.current : 1.0;
       voiceAudioRef.current = p2El;
       p2El.onplaying = () => setIsDuckingForVoice(true);
       const finishPart2 = () => {
@@ -919,7 +1562,8 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
   // Music-channel interactive AI DJ / shout-outs / news break over ducked beat
   const triggerNaturalPresenterBreak = async (
     segmentType: 'song_intro_fact' | 'news_bridge' | 'shoutout_interaction',
-    channelOverride?: RadioChannel | null
+    channelOverride?: RadioChannel | null,
+    isManualClick = false
   ) => {
     const ch = channelOverride !== undefined ? channelOverride : activeChannel;
     if (ch && ch.format === 'podcast_talk') return;
@@ -937,25 +1581,162 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
           channelId: ch?.id,
         }),
       });
-      if (!res.ok) return;
       const out = (await res.json()) as {
-        presenterName: string;
-        presenterVoice: string;
+        presenterName?: string;
+        presenterVoice?: string;
         spokenText?: string;
-        audioBase64: string;
+        audioBase64?: string;
+        correlatedAdvertId?: number | null;
+        correlatedBrandName?: string | null;
+        error?: string;
       };
-      if (isPlayingRef.current && out.audioBase64) {
-        if (ch && activeChannelIdRef.current !== ch.id) return;
-        setActivePresenterVoice(out.presenterVoice);
+      if (!res.ok) {
+        if (isManualClick) setFeedback(out.error || 'Live AI presenter break unavailable right now.');
+        return;
+      }
+      if (out.audioBase64 && out.presenterName) {
+        if (ch && activeChannelIdRef.current !== ch.id && isPlayingRef.current) return;
+        if (out.presenterVoice) setActivePresenterVoice(out.presenterVoice);
         if (out.spokenText) {
           setDjSpokenCaption(out.spokenText);
         }
-        playVoiceOverMusic(`data:audio/wav;base64,${out.audioBase64}`, out.presenterName, ch?.id);
+        if (out.correlatedAdvertId) {
+          const matchedSlideIdx = coverDeck.findIndex(
+            (slide) => slide.kind === 'advert' && slide.advert.id === out.correlatedAdvertId
+          );
+          if (matchedSlideIdx >= 0) {
+            setDeckIndex(matchedSlideIdx);
+          }
+        }
+        if (isPlayingRef.current) {
+          playVoiceOverMusic(`data:audio/wav;base64,${out.audioBase64}`, out.presenterName, ch?.id);
+        } else {
+          playInteractivePresenterAudio(out.audioBase64, out.presenterName);
+        }
       }
     } catch {
-      // keep music uninterrupted
+      if (isManualClick) setFeedback('Could not reach live AI presenter right now.');
     } finally {
       breakInFlightRef.current = false;
+    }
+  };
+
+  // Direct interactive dialogue with the AI Live Radio Presenter across any channel
+  const handleInteractWithPresenter = async (opts?: {
+    customMessage?: string;
+    intent?: 'chat' | 'shoutout' | 'song_request' | 'question' | 'vibe_check';
+  }) => {
+    const rawMsg = (opts?.customMessage ?? presenterMessageText).trim();
+    if (!rawMsg || presenterSending) return;
+
+    const intent = opts?.intent || 'chat';
+    const speakerName = guestName.trim() || user?.display_name || 'Listener';
+
+    if (!opts?.customMessage) {
+      setPresenterMessageText('');
+    }
+    setFeedback(null);
+    setPresenterSending(true);
+
+    const historySnapshot = presenterChatLog.slice(-6).map((item) => ({
+      speaker: item.speaker,
+      text: item.text,
+    }));
+
+    setPresenterChatLog((prev) => [
+      ...prev.slice(-9),
+      { id: Date.now(), speaker: 'listener', author: speakerName, text: rawMsg },
+    ]);
+
+    // If live WebSocket call is open and user just typed a quick prompt, forward to live session too
+    if (liveWsRef.current && liveWsRef.current.readyState === WebSocket.OPEN) {
+      liveWsRef.current.send(JSON.stringify({ type: 'text', text: rawMsg }));
+      setPresenterSending(false);
+      return;
+    }
+
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (token) headers.Authorization = `Bearer ${token}`;
+
+      const res = await fetch('/api/radio/presenter-interact', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          channelId: activeChannel?.id,
+          trackId: isMusicChannel ? activeTrack?.id : undefined,
+          topicId: isPodcastChannel ? displayedTopic?.id : undefined,
+          showId: show?.id,
+          listenerName: speakerName,
+          message: rawMsg,
+          intent,
+          history: historySnapshot,
+        }),
+      });
+
+      const out = (await res.json()) as {
+        presenterName?: string;
+        presenterVoice?: string;
+        spokenText?: string;
+        actionNote?: string | null;
+        suggestedTrackId?: number | null;
+        matchedTrack?: { id: number; title: string; artistName: string } | null;
+        audioBase64?: string;
+        error?: string;
+      };
+
+      if (!res.ok) {
+        setFeedback(out.error || 'Could not reach the AI presenter right now.');
+        return;
+      }
+
+      const hostLabel = out.presenterName || activePresenterLabel;
+      if (out.presenterVoice) setActivePresenterVoice(out.presenterVoice);
+      if (out.spokenText) {
+        setDjSpokenCaption(out.spokenText);
+        setPresenterChatLog((prev) => [
+          ...prev.slice(-9),
+          {
+            id: Date.now() + 1,
+            speaker: 'presenter',
+            author: hostLabel,
+            text: out.spokenText!,
+            audioBase64: out.audioBase64,
+            actionNote: out.actionNote,
+          },
+        ]);
+      }
+
+      if (out.audioBase64) {
+        playInteractivePresenterAudio(out.audioBase64, hostLabel);
+      }
+
+      if (out.suggestedTrackId && isMusicChannel && rotationTracks.length > 0) {
+        const reqIdx = rotationTracks.findIndex((t) => t.id === out.suggestedTrackId);
+        if (reqIdx >= 0) {
+          const baseIdx = Math.floor((syncedSecondsIntoHour % 1800) / 180) % rotationTracks.length;
+          setTrackOffset(reqIdx - baseIdx);
+          if (!isPlayingRef.current) {
+            setIsPlaying(true);
+            startAudioEngine(activeChannel);
+          }
+          setFeedback(
+            out.matchedTrack
+              ? `${hostLabel} queued "${out.matchedTrack.title}" by ${out.matchedTrack.artistName}`
+              : `${hostLabel} queued your requested track!`
+          );
+        }
+      } else if (out.actionNote) {
+        setFeedback(`${hostLabel}: ${out.actionNote}`);
+      }
+
+      if (token && (intent === 'shoutout' || intent === 'question' || intent === 'chat')) {
+        onRefresh();
+      }
+    } catch {
+      setFeedback('Network error talking to the live AI presenter.');
+    } finally {
+      setPresenterSending(false);
     }
   };
 
@@ -988,12 +1769,32 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isPlaying, isPodcastChannel, activeTrack?.id, activeChannel?.id, activePresenterVoice]);
 
-  const stopLiveInterview = () => {
+  const stopLiveInterview = (closeOverlay = true) => {
+    intentionalCallEndRef.current = true;
+    callActiveRef.current = false;
     setLiveInterviewActive(false);
     setLiveInterviewConnecting(false);
+    setHostSpeaking(false);
+    setMicLevel(0);
     setLiveStatusText(null);
+    if (closeOverlay) {
+      setCallOverlayOpen(false);
+      setCallPhase('idle');
+      setCallStartedAtMs(null);
+      setLiveCallError(null);
+    }
+    if (liveRingingStopRef.current) {
+      liveRingingStopRef.current();
+      liveRingingStopRef.current = null;
+    }
+    if (wsPingTimerRef.current) {
+      window.clearInterval(wsPingTimerRef.current);
+      wsPingTimerRef.current = null;
+    }
     if (micProcessorRef.current) {
-      micProcessorRef.current.disconnect();
+      try {
+        micProcessorRef.current.disconnect();
+      } catch {}
       micProcessorRef.current = null;
     }
     if (micStreamRef.current) {
@@ -1024,12 +1825,17 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
       }
       liveWsRef.current = null;
     }
+    // Restore radio broadcast smoothly to full 100% volume WITHOUT pausing or interrupting playback
+    if (isPlayingRef.current) {
+      setBackgroundRadioDuck(1.0);
+    }
   };
 
   useEffect(() => {
     return () => {
+      if (trackStallTimerRef.current) window.clearTimeout(trackStallTimerRef.current);
       stopAudioEngine();
-      stopLiveInterview();
+      stopLiveInterview(true);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -1047,7 +1853,13 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
         // Strictly podcast-only: NO regular music tracks or background beats mixed into podcast talk!
         void startChannelPodcastEpisode(ch, opts);
       } else {
-        startMusicBedForTrack(activeTrack, 0, false);
+        const sched = data.radio.musicSchedule;
+        const syncResumeSec =
+          trackOffset === 0 && activeTrack && sched?.currentTrackId === activeTrack.id
+            ? Math.max(0, sched.trackElapsedSec || 0)
+            : 0;
+        lastPlayedTrackIdRef.current = activeTrack?.id ?? null;
+        startMusicBedForTrack(activeTrack, syncResumeSec, false);
         if (activeTrack) {
           window.setTimeout(() => {
             if (isPlayingRef.current && (!ch || activeChannelIdRef.current === ch.id)) {
@@ -1146,75 +1958,144 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
   };
 
   const togglePlay = () => {
-    if (liveInterviewActive) {
-      stopLiveInterview();
-    }
     if (isPlaying) {
       stopAudioEngine();
       setIsPlaying(false);
     } else {
       setIsPlaying(true);
       startAudioEngine(activeChannel, { topicId: selectedTopicIdOverride, offset: topicOffset });
+      if (callActiveRef.current) {
+        window.setTimeout(() => setBackgroundRadioDuck(bgRadioVolRef.current), 60);
+      }
     }
   };
 
-  // Start Gemini Live real-time AI Interviewer <-> Live Guest Mic WebSocket
+  // Start Gemini Live real-time Presenter <-> Live Caller Mic WebSocket WITHOUT pausing or suppressing radio
   const startLiveInterview = async () => {
     if (!activeChannel) return;
-    if (liveInterviewActive) {
-      stopLiveInterview();
+    if (liveInterviewActive || liveInterviewConnecting) {
+      setCallOverlayOpen(true);
       return;
     }
 
-    // Pause pre-recorded episode audio so the AI Presenter only interviews live
-    if (isPlaying) {
-      stopAudioEngine();
-      setIsPlaying(false);
+    // Reset any stale mic/WS handles before dialing studio line 1
+    if (liveWsRef.current || micStreamRef.current) {
+      stopLiveInterview(false);
     }
 
+    intentionalCallEndRef.current = false;
+    callActiveRef.current = true;
+    setCallOverlayOpen(true);
+    setCallPhase('ringing');
+    setLiveCallError(null);
+    setMicMuted(false);
+    micMutedRef.current = false;
     setLiveInterviewConnecting(true);
-    setLiveStatusText('Connecting to studio mic & AI Presenter...');
+    setLiveStatusText(`Ringing Studio Line 1 · ${activeHostsText}...`);
     setFeedback(null);
+
+    // Softly reduce background radio volume WITHOUT pausing or stopping playback!
+    if (isPlayingRef.current) {
+      setBackgroundRadioDuck(bgRadioVolRef.current);
+    }
+
+    playStudioRingtone();
 
     try {
       const AudioContextClass =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
 
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+        },
+      });
       micStreamRef.current = stream;
 
       const playCtx = new AudioContextClass({ sampleRate: 24000 });
       livePlayCtxRef.current = playCtx;
+      if (playCtx.state === 'suspended') {
+        await playCtx.resume().catch(() => {});
+      }
       liveNextStartRef.current = 0;
+
+      const inviteCode =
+        invitedGuest?.inviteCode ||
+        (() => {
+          try {
+            return new URLSearchParams(window.location.search).get('guestInvite') || '';
+          } catch {
+            return '';
+          }
+        })();
+      const clientKey = getOrCreateClientKey();
 
       const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const topicParam = displayedTopic?.id ? `&topicId=${displayedTopic.id}` : '';
-      const wsUrl = `${wsProto}//${window.location.host}/ws/radio-live-interview?channelId=${activeChannel.id}${topicParam}&guestName=${encodeURIComponent(
-        guestName.trim() || 'Live Guest'
+      const trackParam = isMusicChannel && activeTrack?.id ? `&trackId=${activeTrack.id}` : '';
+      const authParams = `${token ? `&token=${encodeURIComponent(token)}` : ''}${
+        inviteCode ? `&inviteCode=${encodeURIComponent(inviteCode)}` : ''
+      }&clientKey=${encodeURIComponent(clientKey)}`;
+      const wsUrl = `${wsProto}//${window.location.host}/ws/radio-live-interview?channelId=${activeChannel.id}${topicParam}${trackParam}${authParams}&guestName=${encodeURIComponent(
+        guestName.trim() || 'Live Listener'
       )}`;
       const ws = new WebSocket(wsUrl);
       liveWsRef.current = ws;
 
-      ws.onopen = () => {
-        setLiveInterviewConnecting(false);
-        setLiveInterviewActive(true);
-        setLiveStatusText(`Live On-Air: ${activeChannel.hostOneName} is interviewing ${guestName.trim() || 'you'}`);
-
+      ws.onopen = async () => {
+        lastPongAtRef.current = Date.now();
         const micCtx = new AudioContextClass({ sampleRate: 16000 });
         micCtxRef.current = micCtx;
+        if (micCtx.state === 'suspended') {
+          await micCtx.resume().catch(() => {});
+        }
         const source = micCtx.createMediaStreamSource(stream);
-        const processor = micCtx.createScriptProcessor(4096, 1, 1);
+        const processor = micCtx.createScriptProcessor(2048, 1, 1);
+        const silentSink = micCtx.createGain();
+        silentSink.gain.value = 0;
         micProcessorRef.current = processor;
 
         processor.onaudioprocess = (e) => {
+          const float32 = e.inputBuffer.getChannelData(0);
+          if (micMutedRef.current) {
+            setMicLevel(0);
+            return;
+          }
+          setMicLevel(computeRmsLevel(float32));
           if (ws.readyState === WebSocket.OPEN) {
-            const float32 = e.inputBuffer.getChannelData(0);
-            ws.send(JSON.stringify({ type: 'audio', data: floatToInt16Base64(float32) }));
+            ws.send(
+              JSON.stringify({
+                type: 'audio',
+                data: resampleFloatTo16kBase64(float32, micCtx.sampleRate),
+              })
+            );
           }
         };
         source.connect(processor);
-        processor.connect(micCtx.destination);
+        processor.connect(silentSink);
+        silentSink.connect(micCtx.destination);
+
+        if (wsPingTimerRef.current) window.clearInterval(wsPingTimerRef.current);
+        wsPingTimerRef.current = window.setInterval(() => {
+          if (ws.readyState !== WebSocket.OPEN) return;
+          if (Date.now() - lastPongAtRef.current > 11000) {
+            setCallPhase('reconnecting');
+            reportNetworkDisruption(
+              'ws_disrupted',
+              'Live studio call line lost heartbeat for over 10 seconds due to unstable network signal.'
+            );
+            return;
+          }
+          try {
+            ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+          } catch {
+            // ignore
+          }
+        }, 4000);
       };
 
       ws.onmessage = (event) => {
@@ -1224,12 +2105,35 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
             data?: string;
             text?: string;
             presenterName?: string;
+            hostTwoName?: string | null;
+            catTimeStr?: string;
             message?: string;
           };
 
-          if (msg.type === 'ready' && msg.presenterName) {
-            setLiveStatusText(`On-Air with ${msg.presenterName} — Speak naturally into your mic!`);
+          if (msg.type === 'ringing') {
+            setCallPhase('ringing');
+            const hostsLabel = msg.hostTwoName
+              ? `${msg.presenterName || activeChannel.hostOneName} & ${msg.hostTwoName}`
+              : msg.presenterName || activeChannel.hostOneName;
+            setLiveStatusText(`Studio Line 1 Ringing — ${hostsLabel} picking up...`);
+          } else if (msg.type === 'ready') {
+            if (liveRingingStopRef.current) {
+              liveRingingStopRef.current();
+              liveRingingStopRef.current = null;
+            }
+            setLiveInterviewConnecting(false);
+            setLiveInterviewActive(true);
+            setCallPhase('on_air');
+            setCallStartedAtMs(Date.now());
+            setLiveCallError(null);
+            reportNetworkRecovered();
+            const hostName = msg.presenterName || activeChannel.hostOneName;
+            setLiveStatusText(`ON AIR with ${hostName} · ${msg.catTimeStr || syncedCatTimeStr}`);
+          } else if (msg.type === 'pong') {
+            lastPongAtRef.current = Date.now();
+            setCallPhase((prev) => (prev === 'reconnecting' ? 'on_air' : prev));
           } else if (msg.type === 'interrupted') {
+            setHostSpeaking(false);
             for (const src of liveSourcesRef.current) {
               try {
                 src.stop();
@@ -1241,6 +2145,10 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
             if (livePlayCtxRef.current) liveNextStartRef.current = livePlayCtxRef.current.currentTime;
           } else if (msg.type === 'audio' && msg.data && livePlayCtxRef.current) {
             const pCtx = livePlayCtxRef.current;
+            if (pCtx.state === 'suspended') {
+              void pCtx.resume().catch(() => {});
+            }
+            setHostSpeaking(true);
             const samples = pcm24kBase64ToFloat32(msg.data);
             const audioBuf = pCtx.createBuffer(1, samples.length, 24000);
             audioBuf.getChannelData(0).set(samples);
@@ -1248,18 +2156,27 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
             src.buffer = audioBuf;
             src.connect(pCtx.destination);
 
-            const startAt = Math.max(liveNextStartRef.current, pCtx.currentTime);
+            const startAt = Math.max(liveNextStartRef.current, pCtx.currentTime + 0.025);
             src.start(startAt);
             liveNextStartRef.current = startAt + audioBuf.duration;
             liveSourcesRef.current.add(src);
-            src.onended = () => liveSourcesRef.current.delete(src);
+            src.onended = () => {
+              liveSourcesRef.current.delete(src);
+              if (liveSourcesRef.current.size === 0) {
+                setHostSpeaking(false);
+              }
+            };
+          } else if (msg.type === 'turnComplete') {
+            if (liveSourcesRef.current.size === 0) {
+              setHostSpeaking(false);
+            }
           } else if (msg.type === 'outputTranscript' && msg.text) {
             setInterviewLog((prev) => {
               const last = prev[prev.length - 1];
               if (last && last.speaker === 'ai') {
                 return [...prev.slice(0, -1), { ...last, text: `${last.text}${msg.text}` }];
               }
-              return [...prev.slice(-10), { id: Date.now(), speaker: 'ai', text: msg.text! }];
+              return [...prev.slice(-14), { id: Date.now(), speaker: 'ai', text: msg.text! }];
             });
           } else if (msg.type === 'inputTranscript' && msg.text) {
             setInterviewLog((prev) => {
@@ -1267,13 +2184,25 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
               if (last && last.speaker === 'guest') {
                 return [...prev.slice(0, -1), { ...last, text: `${last.text}${msg.text}` }];
               }
-              return [...prev.slice(-10), { id: Date.now(), speaker: 'guest', text: msg.text! }];
+              return [...prev.slice(-14), { id: Date.now(), speaker: 'guest', text: msg.text! }];
             });
           } else if (msg.type === 'error') {
-            setFeedback(msg.message || 'Live interview mic unavailable — you can still type replies below.');
-            stopLiveInterview();
+            const errTxt = msg.message || 'Live studio connection disrupted — tap Reconnect or type below.';
+            setLiveCallError(errTxt);
+            setCallPhase('error');
+            setLiveInterviewConnecting(false);
+            setLiveInterviewActive(false);
+            if (liveRingingStopRef.current) {
+              liveRingingStopRef.current();
+              liveRingingStopRef.current = null;
+            }
+            reportNetworkDisruption('ws_disrupted', errTxt);
           } else if (msg.type === 'closed') {
-            stopLiveInterview();
+            if (!intentionalCallEndRef.current) {
+              setCallPhase('error');
+              setLiveCallError('Studio call line closed unexpectedly. Tap Reconnect Call to resume.');
+              stopLiveInterview(false);
+            }
           }
         } catch {
           // ignore malformed messages
@@ -1281,16 +2210,37 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
       };
 
       ws.onerror = () => {
-        setFeedback('Could not open live mic session — use Type Answer below to be interviewed.');
-        stopLiveInterview();
+        if (intentionalCallEndRef.current) return;
+        const msgTxt = 'Network disruption affected the live call-in line. Check your connection or reconnect.';
+        setLiveCallError(msgTxt);
+        setCallPhase('error');
+        setLiveInterviewConnecting(false);
+        setLiveInterviewActive(false);
+        if (liveRingingStopRef.current) {
+          liveRingingStopRef.current();
+          liveRingingStopRef.current = null;
+        }
+        reportNetworkDisruption('ws_disrupted', msgTxt);
       };
       ws.onclose = () => {
-        stopLiveInterview();
+        if (!intentionalCallEndRef.current) {
+          setCallPhase('error');
+          setLiveCallError((prev) => prev || 'Call-in connection dropped due to network interruption.');
+          stopLiveInterview(false);
+        }
       };
     } catch {
+      if (liveRingingStopRef.current) {
+        liveRingingStopRef.current();
+        liveRingingStopRef.current = null;
+      }
       setLiveInterviewConnecting(false);
-      setFeedback('Microphone access blocked — type your answer below so the AI Presenter can interview you.');
-      stopLiveInterview();
+      setCallPhase('error');
+      setLiveCallError('Microphone permission is blocked or unavailable. You can still send typed shout-outs and messages to the host below.');
+      callActiveRef.current = false;
+      if (isPlayingRef.current) {
+        setBackgroundRadioDuck(1.0);
+      }
     }
   };
 
@@ -1504,6 +2454,9 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
       if (!res.ok) {
         setFeedback(out.error || 'Listening tick skipped');
       } else {
+        const earned = Number(out.gbuzzEarned || gbuzzPerMin);
+        setPendingEarnedOffset((prev) => prev + earned);
+        spawnGbuzzBubbles(5, true);
         setFeedback(`+${out.gbuzzEarned} GBuzz earned (-${out.juzzupSpent} Juzzup)`);
         onRefresh();
       }
@@ -1530,6 +2483,46 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
     }
   };
 
+  const dispatchLiveShoutout = async (rawText: string) => {
+    const trimmed = rawText.trim().slice(0, 180);
+    if (!trimmed) return false;
+    const sender = user?.display_name || guestName.trim() || 'Live Listener';
+    const optimisticEntry = `${sender}: ${trimmed} (${syncedCatClockFullStr})`;
+    setLiveShoutouts((prev) => [optimisticEntry, ...prev].slice(0, 12));
+
+    if (liveWsRef.current && liveWsRef.current.readyState === WebSocket.OPEN) {
+      liveWsRef.current.send(JSON.stringify({ type: 'shoutout', text: trimmed }));
+      setInterviewLog((prev) => [
+        ...prev.slice(-14),
+        { id: Date.now(), speaker: 'guest', text: `[Live Shout-out @ ${syncedCatClockFullStr}] ${trimmed}` },
+      ]);
+    }
+
+    if (token) {
+      try {
+        const res = await fetch('/api/radio/shoutouts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ message: trimmed }),
+        });
+        if (res.ok) {
+          const out = (await res.json()) as { catTimeStr?: string };
+          setFeedback(`Live On-Air Shout-Out at ${out.catTimeStr || syncedCatClockFullStr}!`);
+        }
+      } catch {
+        // already sent optimistically / over WS
+      }
+    }
+
+    if (!liveWsRef.current || liveWsRef.current.readyState !== WebSocket.OPEN) {
+      void handleInteractWithPresenter({
+        intent: 'shoutout',
+        customMessage: `Live on-air shout-out at exact ${syncedCatClockFullStr} from ${sender}: "${trimmed}". Read this live right now!`,
+      });
+    }
+    return true;
+  };
+
   const submitShoutout = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!token) {
@@ -1537,20 +2530,9 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
       return;
     }
     if (!shoutoutText.trim()) return;
-    const res = await fetch('/api/radio/shoutouts', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-      body: JSON.stringify({ message: shoutoutText }),
-    });
-    if (res.ok) {
-      setShoutoutText('');
-      setFeedback(`Shout-out queued for ${activePresenterLabel}.`);
-      if (isPlayingRef.current && !isPodcastChannel) {
-        window.setTimeout(() => {
-          void triggerNaturalPresenterBreak('shoutout_interaction', activeChannel);
-        }, 1400);
-      }
-    }
+    const msg = shoutoutText.trim();
+    setShoutoutText('');
+    await dispatchLiveShoutout(msg);
   };
 
   const renderPeekCard = (slide: CoverDeckSlide | null, side: 'left' | 'right') => {
@@ -1578,13 +2560,16 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
     );
   };
 
-  const activeHostsText = activeChannel
-    ? effectiveInteractionMode === 'ai_live_interview'
-      ? `${activeChannel.hostOneName} · Live Interviewer`
-      : activeChannel.dualHost && activeChannel.hostTwoName
-      ? `${activeChannel.hostOneName} & ${activeChannel.hostTwoName}`
-      : activeChannel.hostOneName
-    : activePresenterLabel;
+  const activeHostsText =
+    activeCatScheduleBlock && isChannelLiveNow
+      ? activeCatScheduleBlock.hostsLabel
+      : activeChannel
+      ? effectiveInteractionMode === 'ai_live_interview'
+        ? `${activeChannel.hostOneName} · Live Interviewer`
+        : activeChannel.dualHost && activeChannel.hostTwoName
+        ? `${activeChannel.hostOneName} & ${activeChannel.hostTwoName}`
+        : activeChannel.hostOneName
+      : activePresenterLabel;
 
   const musicMixChannel = useMemo(
     () => channels.find((c) => c.format === 'music_mix' || c.slug === 'zoin-music') || null,
@@ -1626,25 +2611,7 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
         onOpenAuth('login');
         return false;
       }
-      try {
-        const res = await fetch('/api/radio/shoutouts', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-          body: JSON.stringify({ message: trimmed }),
-        });
-        if (res.ok) {
-          setFeedback(`Shout-out queued for ${activePresenterLabel}.`);
-          if (isPlayingRef.current && !isPodcastChannel) {
-            window.setTimeout(() => {
-              void triggerNaturalPresenterBreak('shoutout_interaction', activeChannel);
-            }, 1400);
-          }
-          return true;
-        }
-        return false;
-      } catch {
-        return false;
-      }
+      return dispatchLiveShoutout(trimmed);
     },
   }));
 
@@ -1659,6 +2626,166 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
             }, transparent 68%), radial-gradient(ellipse 65% 40% at 15% 10%, rgba(245, 158, 11, 0.12), transparent 55%), linear-gradient(180deg, #16121E 0%, #110D18 100%)`,
       }}
     >
+      {/* Rising GBuzz Bubbles Particle Layer */}
+      {risingBubbles.length > 0 && (
+        <div className="fixed inset-0 pointer-events-none z-40 overflow-hidden" aria-hidden="true">
+          {risingBubbles.map((bubble) => (
+            <div
+              key={bubble.id}
+              className="zoin-gbuzz-bubble absolute top-0 left-0 rounded-full flex items-center justify-center"
+              style={
+                {
+                  width: `${bubble.sizePx}px`,
+                  height: `${bubble.sizePx}px`,
+                  '--sx': `${bubble.sx}px`,
+                  '--sy': `${bubble.sy}px`,
+                  '--ex': `${bubble.ex}px`,
+                  '--ey': `${bubble.ey}px`,
+                  '--sway1': `${bubble.sway1}px`,
+                  '--sway2': `${bubble.sway2}px`,
+                  '--dur': `${bubble.durationMs}ms`,
+                  '--peak-opacity': bubble.hasGbuzz ? '0.95' : '0.54',
+                  '--mid-opacity': bubble.hasGbuzz ? '0.90' : '0.42',
+                  '--end-opacity': bubble.hasGbuzz ? '0.82' : '0.18',
+                  '--late-scale': bubble.hasGbuzz ? '0.90' : '0.82',
+                  '--final-scale': bubble.hasGbuzz ? '0.26' : '0.42',
+                  background: bubble.hasGbuzz
+                    ? bubble.isBurst
+                      ? 'radial-gradient(circle at 30% 28%, rgba(255,255,255,0.94) 0%, rgba(252,211,77,0.90) 34%, rgba(52,211,153,0.78) 72%, rgba(16,185,129,0.40) 100%)'
+                      : 'radial-gradient(circle at 32% 28%, rgba(255,255,255,0.90) 0%, rgba(110,231,183,0.84) 32%, rgba(16,185,129,0.58) 72%, rgba(251,191,36,0.34) 100%)'
+                    : 'radial-gradient(circle at 32% 28%, rgba(255,255,255,0.62) 0%, rgba(203,213,225,0.28) 48%, rgba(148,163,184,0.12) 100%)',
+                  border: bubble.hasGbuzz
+                    ? '1px solid rgba(167, 243, 208, 0.55)'
+                    : '1px solid rgba(255, 255, 255, 0.28)',
+                  boxShadow: bubble.hasGbuzz
+                    ? bubble.isBurst
+                      ? '0 0 18px rgba(251, 191, 36, 0.68), inset 0 1px 2px rgba(255,255,255,0.8)'
+                      : '0 0 14px rgba(52, 211, 153, 0.55), inset 0 1px 2px rgba(255,255,255,0.7)'
+                    : 'inset 0 1px 2px rgba(255,255,255,0.38)',
+                } as React.CSSProperties
+              }
+            >
+              {bubble.hasGbuzz && bubble.sizePx >= 17 && (
+                <span className="text-[8px] font-extrabold text-emerald-950/85 leading-none select-none">
+                  G
+                </span>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Top-Right Real-Time GBuzz Accumulation Collector Bubble */}
+      <div
+        className={`fixed top-[116px] right-3 sm:top-[82px] sm:right-6 z-40 pointer-events-auto ${
+          isPlaying && autoEarnEnabled ? 'zoin-collector-bob' : ''
+        }`}
+      >
+        <button
+          ref={collectorBubbleRef}
+          type="button"
+          onClick={() => {
+            if (!user) {
+              onOpenAuth('login');
+              return;
+            }
+            if (user.phone_verified !== 1) {
+              onOpenAuth('verify_phone');
+              return;
+            }
+            setFeedback(
+              `Real-time GBuzz: ${realtimeGbuzzTotal.toFixed(2)} GBuzz (${
+                isPlaying && autoEarnEnabled && canCreditRealGbuzz
+                  ? `streaming +${gbuzzPerMin}/min · fill ${collectorFillPct}%`
+                  : activeJuzzupBalances.length === 0
+                  ? 'no Juzzup active — collector empty until GBuzz increases'
+                  : 'auto-earn ready'
+              })`
+            );
+          }}
+          aria-label={`Total real-time GBuzz accumulated: ${realtimeGbuzzTotal.toFixed(2)} GBuzz`}
+          style={{
+            transform: `scale(${
+              canCreditRealGbuzz && isPlaying && autoEarnEnabled && absorbedBubbleCount > 0
+                ? Math.min(1.16, 1 + Math.min(absorbedBubbleCount, 24) * 0.0055)
+                : 1
+            })`,
+          }}
+          className={`relative w-[78px] h-[78px] sm:w-[88px] sm:h-[88px] rounded-full flex flex-col items-center justify-center overflow-hidden border bg-[#121622]/85 backdrop-blur-md transition-transform duration-300 ios-press ${
+            collectorFillPct > 0
+              ? 'border-emerald-300/55 shadow-[0_10px_28px_rgba(16,185,129,0.32),inset_0_2px_10px_rgba(255,255,255,0.22)]'
+              : 'border-white/20 shadow-[0_8px_22px_rgba(0,0,0,0.42),inset_0_2px_8px_rgba(255,255,255,0.14)]'
+          }`}
+        >
+          {/* Bubble Absorb Ripple */}
+          {absorbPulseKey > 0 && (
+            <span
+              key={absorbPulseKey}
+              className="zoin-collector-pulse absolute inset-0 rounded-full border-2 border-emerald-300/75 pointer-events-none"
+              aria-hidden="true"
+            />
+          )}
+
+          {/* Liquid Accumulation Fill — strictly rises ONLY when GBuzz increases */}
+          <div
+            aria-hidden="true"
+            className="absolute inset-0 transition-transform duration-700 ease-out"
+            style={{
+              transform: `translateY(${100 - collectorFillPct}%)`,
+            }}
+          >
+            {collectorFillPct > 0 && (
+              <div
+                className="zoin-liquid-crest absolute -top-2 -left-1/4 w-[150%] h-4 rounded-[100%] bg-emerald-300/45 blur-[1px]"
+              />
+            )}
+            <div
+              className="w-full h-full"
+              style={{
+                background:
+                  'linear-gradient(180deg, rgba(52,211,153,0.45) 0%, rgba(16,185,129,0.62) 55%, rgba(245,158,11,0.44) 100%)',
+              }}
+            />
+          </div>
+
+          {/* Glossy Sphere Specular Highlight */}
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute top-1.5 left-3 w-7 h-3 rounded-full bg-white/30 blur-[1px] -rotate-12"
+          />
+
+          {/* Real-Time Accumulation Readout */}
+          <div className="relative z-10 flex flex-col items-center justify-center text-center px-1.5">
+            <span className="text-[9px] font-bold uppercase tracking-[0.14em] text-emerald-200/95 leading-none">
+              GBuzz
+            </span>
+            <span
+              className={`mt-0.5 font-mono-num font-extrabold text-white leading-none tabular-nums drop-shadow-sm ${
+                realtimeGbuzzTotal >= 1000 ? 'text-xs' : 'text-sm sm:text-base'
+              }`}
+            >
+              {realtimeGbuzzTotal.toFixed(2)}
+            </span>
+            <span className="mt-1 inline-flex items-center gap-1 text-[9px] font-mono-num font-semibold leading-none text-emerald-200">
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  canCreditRealGbuzz && isPlaying && autoEarnEnabled
+                    ? 'bg-emerald-300'
+                    : 'bg-white/35'
+                }`}
+              />
+              {isPlaying && autoEarnEnabled
+                ? canCreditRealGbuzz
+                  ? `+${gbuzzPerMin}/m`
+                  : 'No gain'
+                : autoEarnEnabled
+                ? 'Armed'
+                : 'Off'}
+            </span>
+          </div>
+        </button>
+      </div>
+
       {/* Top Header */}
       <header className="w-full max-w-5xl mx-auto px-4 pt-3.5 pb-1.5 flex items-center justify-between gap-3 shrink-0">
         <button
@@ -1667,14 +2794,14 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
             if (radioView !== 'playing') {
               setRadioView('playing');
             } else if (onBack) {
-              // Keep live audio playing in background & pop-up dock when leaving full-screen studio
               onBack();
             }
           }}
-          className="h-11 w-11 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center text-white/85 hover:text-white hover:bg-white/10 shrink-0"
-          aria-label={radioView !== 'playing' ? 'Back to player' : 'Minimize radio to pop-up'}
+          className="h-11 px-3 rounded-2xl bg-white/8 border border-white/15 flex items-center justify-center gap-1.5 text-white hover:bg-white/15 shrink-0 whitespace-nowrap ios-press"
+          aria-label={radioView !== 'playing' ? 'Back to radio player' : 'Back to app'}
         >
-          <ArrowLeft className="h-5 w-5" />
+          <ArrowLeft className="h-4 w-4 shrink-0" />
+          <span className="text-xs font-semibold">{radioView !== 'playing' ? 'Player' : 'Back'}</span>
         </button>
 
         <div className="text-center min-w-0">
@@ -1689,8 +2816,8 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
             {activeChannel?.sponsorName && (
               <span className="text-amber-300 font-semibold">Powered by {activeChannel.sponsorName} · </span>
             )}
-            {activeChannel?.languageFocus || 'English'} · {activeHostsText}
-            {data.catClock?.catTimeStr ? ` · ${data.catClock.catTimeStr}` : ''}
+            {activeCatScheduleBlock?.languageFocus || activeChannel?.languageFocus || 'English'} · {activeHostsText} ·{' '}
+            <span className="font-mono-num text-amber-300 font-semibold">{syncedCatTimeStr}</span>
           </div>
         </div>
 
@@ -1759,16 +2886,30 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
             <div className="relative w-full flex items-center justify-center py-0.5">
               {renderPeekCard(prevSlide, 'left')}
 
-              {activeSlide && (
+              {activeSlide && (() => {
+                const activeAdvertGallery =
+                  activeSlide.kind === 'advert' ? getAdvertGalleryImages(activeSlide.advert) : [];
+                const activeAdvertImage =
+                  activeSlide.kind === 'advert' && activeAdvertGallery.length > 0
+                    ? activeAdvertGallery[adGalleryTick % activeAdvertGallery.length]
+                    : activeSlide.kind === 'advert'
+                    ? activeSlide.advert.imageUrl
+                    : activeSlide.imageUrl;
+                const activeAdvertMatch =
+                  activeSlide.kind === 'advert' && !isPodcastChannel && activeTrack
+                    ? scoreAdvertForTrack(activeSlide.advert, activeTrack)
+                    : null;
+
+                return (
                 <div
                   onDoubleClick={() => void handleToggleLike(true)}
                   className="relative z-10 w-[265px] sm:w-[305px] aspect-[3/4] rounded-[28px] overflow-hidden border border-white/15 shadow-[0_24px_60px_rgba(0,0,0,0.65)] select-none bg-[#1B1426]"
                 >
                   <img
-                    src={activeSlide.kind === 'advert' ? activeSlide.advert.imageUrl : activeSlide.imageUrl}
+                    src={activeAdvertImage}
                     alt={activeSlide.kind === 'advert' ? activeSlide.advert.title : activeSlide.title}
                     referrerPolicy="no-referrer"
-                    className="h-full w-full object-cover"
+                    className="h-full w-full object-cover transition-opacity duration-300"
                   />
 
                   <div
@@ -1796,7 +2937,11 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
                   <div className="absolute top-3 inset-x-3 z-10 flex items-center justify-between gap-2">
                     <span className="rounded-xl bg-black/60 backdrop-blur-md border border-white/15 px-2.5 py-1 text-[11px] font-semibold text-white/95 truncate">
                       {activeSlide.kind === 'advert'
-                        ? `${activeSlide.advert.brandName} · Commercial`
+                        ? `${activeSlide.advert.brandName} · ${
+                            activeAdvertMatch && activeAdvertMatch.score >= 15
+                              ? `Synced to ${activeAdvertMatch.matchedLabel || activeTrack?.genre || 'Music'}`
+                              : 'Commercial'
+                          }`
                         : activeSlide.kind === 'podcast'
                         ? `${activeSlide.category} · ${activeSlide.interactionMode === 'ai_live_interview' ? 'AI Live Interview' : 'Podcast'}`
                         : activeChannel?.sponsorName
@@ -1823,6 +2968,34 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
                     </button>
                   </div>
 
+                  {/* Brand Gallery Multi-Image Progress Strip */}
+                  {activeSlide.kind === 'advert' && activeAdvertGallery.length > 1 && (
+                    <div className="absolute top-14 inset-x-3 z-10 flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1 flex-1">
+                        {activeAdvertGallery.map((gUrl, gIdx) => {
+                          const isCurrentImg = gIdx === adGalleryTick % activeAdvertGallery.length;
+                          return (
+                            <button
+                              key={`${gUrl}-${gIdx}`}
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setAdGalleryTick(gIdx);
+                              }}
+                              aria-label={`View brand image ${gIdx + 1}`}
+                              className={`h-1.5 flex-1 rounded-full transition-all ${
+                                isCurrentImg ? 'bg-amber-400' : 'bg-white/30 hover:bg-white/55'
+                              }`}
+                            />
+                          );
+                        })}
+                      </div>
+                      <span className="rounded-md bg-black/65 border border-white/15 px-1.5 py-0.5 text-[10px] font-mono-num text-white/90">
+                        {(adGalleryTick % activeAdvertGallery.length) + 1}/{activeAdvertGallery.length}
+                      </span>
+                    </div>
+                  )}
+
                   {/* Clean Bottom Overlay */}
                   <div className="absolute bottom-11 inset-x-3 z-10 flex items-end justify-between gap-2">
                     {activeSlide.kind === 'advert' ? (
@@ -1830,6 +3003,11 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
                         <div className="min-w-0 drop-shadow space-y-1">
                           <div className="font-display text-xs font-bold text-white truncate">{activeSlide.advert.title}</div>
                           <div className="text-[10px] text-amber-300 truncate">{activeSlide.advert.brandName}</div>
+                          {activeSlide.advert.musicCorrelationNote && (
+                            <p className="text-[10px] text-white/80 line-clamp-2 leading-snug">
+                              {activeSlide.advert.musicCorrelationNote}
+                            </p>
+                          )}
                           {activeSlide.advert.ctaValue && (
                             <button
                               type="button"
@@ -1928,7 +3106,8 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
                     </div>
                   </button>
                 </div>
-              )}
+                );
+              })()}
 
               {renderPeekCard(nextSlide, 'right')}
             </div>
@@ -1993,8 +3172,10 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
                   ? `${activeSlide.advert.brandName} · ${activeTrack ? `Music: ${activeTrack.title}` : activeChannel?.name || 'Zoin Radio'}`
                   : activeTrack
                   ? `${activeTrack.artist_name} · ${activeTrack.artist_city}${
-                      activeChannel?.sponsorName ? ` · Sponsored by ${activeChannel.sponsorName}` : ''
-                    }`
+                      data.radio.musicSchedule?.activeDaypart
+                        ? ` · ${data.radio.musicSchedule.activeDaypart.name}`
+                        : ''
+                    }${activeChannel?.sponsorName ? ` · Sponsored by ${activeChannel.sponsorName}` : ''}`
                   : activeHostsText}
               </div>
               <h1 className="font-display text-2xl sm:text-3xl font-extrabold text-white tracking-tight truncate">
@@ -2040,6 +3221,33 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
                 </div>
               )}
 
+              {/* 24-Hour CAT Broadcast Show, 60-Min Clock Slice & Full-Screen Trigger */}
+              {data.broadcast24h && activeCatScheduleBlock && (
+                <div className="pt-1.5 flex flex-col items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setShowClockPanel(true)}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-white/[0.06] border border-white/15 hover:border-amber-400/40 px-3 py-1.5 text-[11px] text-white/85 transition"
+                  >
+                    <Clock className="h-3 w-3 text-amber-300 shrink-0" />
+                    <span className="font-mono-num font-bold text-amber-200">
+                      {isChannelLiveNow
+                        ? `LIVE ${syncedCatClockFullStr}`
+                        : `${syncedCatClockFullStr} · Slot ${activeCatScheduleBlock.timeWindowLabel}`}
+                    </span>
+                    <span className="text-white/40">·</span>
+                    <span className="truncate max-w-[165px] sm:max-w-xs font-semibold">{activeCatScheduleBlock.showTitle}</span>
+                    {activeClockSlice && (
+                      <>
+                        <span className="text-white/40">·</span>
+                        <span className="font-mono-num text-emerald-300 font-bold">{activeClockSlice.window}</span>
+                      </>
+                    )}
+                    <ChevronUp className="h-3.5 w-3.5 text-white/60 shrink-0 rotate-180" />
+                  </button>
+                </div>
+              )}
+
               {(episodeLoading || isDuckingForVoice) && (
                 <div className="space-y-1 pt-0.5">
                   <div className="text-xs text-amber-300 font-medium">
@@ -2064,23 +3272,38 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
               )}
             </div>
 
-            {!isPodcastChannel && isPlaying && (
-              <div className="flex items-center justify-center gap-2">
+            {!isPodcastChannel && (
+              <div className="flex flex-wrap items-center justify-center gap-2">
                 <button
                   type="button"
-                  onClick={() => void triggerNaturalPresenterBreak('shoutout_interaction', activeChannel)}
-                  className="min-h-[34px] px-3 rounded-xl bg-white/8 border border-white/15 hover:bg-white/15 text-[11px] font-semibold text-amber-200 flex items-center gap-1.5"
+                  onClick={() => void triggerNaturalPresenterBreak('shoutout_interaction', activeChannel, true)}
+                  className="min-h-[36px] px-3 rounded-xl bg-white/8 border border-white/15 hover:bg-white/15 text-xs font-semibold text-amber-200 flex items-center gap-1.5"
                 >
-                  <Mic className="h-3.5 w-3.5 text-amber-300" />
-                  <span>DJ Shout-out Break</span>
+                  <Sparkles className="h-3.5 w-3.5 text-amber-300" />
+                  <span>DJ Break Now</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={presenterSending}
+                  onClick={() =>
+                    void dispatchLiveShoutout(
+                      `Live ${syncedCatClockFullStr} shout-out on ${activeChannel?.name || 'Zoin Radio'} from ${
+                        guestName.trim() || 'Lusaka Listener'
+                      }!`
+                    )
+                  }
+                  className="min-h-[36px] px-3 rounded-xl bg-amber-400/15 border border-amber-400/35 hover:bg-amber-400/25 text-xs font-semibold text-amber-200 flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  <Clock className="h-3.5 w-3.5 text-amber-300" />
+                  <span>Live Time Shout ({syncedCatClockFullStr})</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setRadioView('chat')}
-                  className="min-h-[34px] px-3 rounded-xl bg-white/8 border border-white/15 hover:bg-white/15 text-[11px] font-semibold text-emerald-200 flex items-center gap-1.5"
+                  className="min-h-[36px] px-3 rounded-xl bg-white/8 border border-white/15 hover:bg-white/15 text-xs font-semibold text-emerald-200 flex items-center gap-1.5"
                 >
                   <MessageSquare className="h-3.5 w-3.5 text-emerald-300" />
-                  <span>Send Shout-out</span>
+                  <span>Community Wall</span>
                 </button>
               </div>
             )}
@@ -2183,67 +3406,156 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
               </div>
             )}
 
-            {/* Live AI Presenter Interview Studio (only active when channel or topic mode = ai_live_interview or invitedGuest matches) */}
-            {((isPodcastChannel && effectiveInteractionMode === 'ai_live_interview') ||
-              (invitedGuest && activeChannel?.id === invitedGuest.channelId)) &&
-              activeChannel && (
-              <div className="w-full max-w-lg rounded-2xl bg-sky-500/10 border border-sky-400/35 p-3.5 space-y-2.5">
+            {/* Interactive Live AI Radio Presenter Console (Available on ALL Channels) */}
+            {activeChannel && (
+              <div className="w-full max-w-lg rounded-2xl bg-white/[0.06] border border-amber-400/25 p-3.5 space-y-2.5 shadow-lg">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <div className="text-xs font-bold text-sky-200 flex items-center gap-1.5">
-                      <Mic className="h-3.5 w-3.5 text-sky-400" />
-                      <span>Live Studio: {activeChannel.hostOneName} Interviews Tuned-In Guest</span>
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-amber-200 flex items-center gap-1.5">
+                      <span className={`h-2 w-2 rounded-full shrink-0 ${liveInterviewActive || presenterSending || isDuckingForVoice ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}`} />
+                      <span className="truncate">
+                        Talk Live to {activeHostsText}
+                      </span>
                     </div>
-                    <div className="text-[11px] text-white/65">
-                      {liveStatusText || 'Step onto the airwaves—our AI Presenter interviews you live (3s safety buffer active).'}
+                    <div className="text-[11px] text-white/65 truncate">
+                      {liveStatusText ||
+                        (presenterSending
+                          ? `${activePresenterLabel} is coming onto the mic...`
+                          : isPodcastChannel
+                          ? 'Ask the host, weigh in on the topic, or call in live on mic'
+                          : 'Send a shout-out, ask about the song, request a vibe, or call in live')}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    disabled={liveInterviewConnecting}
-                    onClick={() => void startLiveInterview()}
-                    className={`min-h-[38px] px-3 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all ${
-                      liveInterviewActive
-                        ? 'bg-rose-500 text-white'
-                        : 'bg-sky-400 text-slate-950 hover:bg-sky-300'
-                    }`}
-                  >
-                    {liveInterviewActive ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
-                    <span>
-                      {liveInterviewConnecting
-                        ? 'Connecting...'
-                        : liveInterviewActive
-                        ? 'Leave Live Mic'
-                        : 'Join on Mic (Live)'}
-                    </span>
-                  </button>
-                </div>
-
-                <div className="flex items-center gap-2">
-                  <input
-                    type="text"
-                    value={guestName}
-                    onChange={(e) => setGuestName(e.target.value)}
-                    placeholder="Your on-air guest name"
-                    disabled={liveInterviewActive}
-                    className="w-40 min-h-[36px] rounded-xl bg-black/35 border border-white/15 px-2.5 text-xs text-white placeholder:text-white/40"
-                  />
-                  {interviewLog.length === 0 && !liveInterviewActive && (
+                  <div className="flex items-center gap-2 shrink-0">
+                    {(liveInterviewActive || liveInterviewConnecting || callPhase === 'ringing') && (
+                      <button
+                        type="button"
+                        onClick={() => stopLiveInterview(true)}
+                        className="min-h-[38px] px-3 rounded-xl bg-rose-500 text-white text-xs font-bold flex items-center gap-1.5 whitespace-nowrap"
+                      >
+                        <PhoneOff className="h-3.5 w-3.5" />
+                        <span>Hang Up</span>
+                      </button>
+                    )}
                     <button
                       type="button"
-                      disabled={interviewSending}
-                      onClick={() => void submitInterviewTurn(undefined, true)}
-                      className="min-h-[36px] px-3 rounded-xl bg-white/10 border border-white/15 text-xs font-semibold text-white hover:bg-white/15 disabled:opacity-50"
+                      onClick={() => void startLiveInterview()}
+                      className={`min-h-[38px] px-3 rounded-xl text-xs font-bold flex items-center gap-1.5 shrink-0 whitespace-nowrap transition-all ${
+                        liveInterviewActive || liveInterviewConnecting
+                          ? 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
+                          : 'bg-sky-400 text-slate-950 hover:bg-sky-300'
+                      }`}
                     >
-                      {interviewSending ? 'Prompting Host...' : 'Start Text Q&A Interview'}
+                      {liveInterviewActive ? <PhoneCall className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
+                      <span>
+                        {liveInterviewConnecting
+                          ? 'Ringing Studio...'
+                          : liveInterviewActive
+                          ? 'Open Live Call Studio'
+                          : 'Call In Live (Mic)'}
+                      </span>
                     </button>
-                  )}
+                  </div>
                 </div>
 
-                {interviewLog.length > 0 && (
-                  <div className="max-h-32 overflow-y-auto space-y-1.5 rounded-xl bg-black/35 border border-white/10 p-2.5 text-xs">
+                {/* 1-Tap Listener Engagement Prompts */}
+                {!liveInterviewActive && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {(isPodcastChannel
+                      ? [
+                          {
+                            label: 'Ask the host',
+                            intent: 'question' as const,
+                            msg: `Hey ${activeChannel.hostOneName}, explain the biggest practical takeaway on "${displayedTopic?.title || activeChannel.name}" for Zambian listeners right now!`,
+                          },
+                          {
+                            label: `Time Shout (${syncedCatTimeStr})`,
+                            intent: 'shoutout' as const,
+                            msg: `Give Zambia a live ${syncedCatTimeStr} time check shout-out for ${guestName.trim() || 'your listener'} tuned into ${activeChannel.name}!`,
+                          },
+                          {
+                            label: 'Give my take',
+                            intent: 'vibe_check' as const,
+                            msg: `Big respect to the studio! Bring me into the conversation on ${displayedTopic?.title || activeChannel.name}.`,
+                          },
+                          {
+                            label: 'Shout me out',
+                            intent: 'shoutout' as const,
+                            msg: `Shout-out from ${guestName.trim() || 'your listener'} locked into ${activeChannel.name} across Zambia at ${syncedCatTimeStr}!`,
+                          },
+                        ]
+                      : [
+                          {
+                            label: `Time Shout (${syncedCatTimeStr})`,
+                            intent: 'shoutout' as const,
+                            msg: `Give Zambia an exact ${syncedCatTimeStr} time check shout-out from ${guestName.trim() || 'your listener'} tuned into ${activeChannel.name}!`,
+                          },
+                          {
+                            label: 'Shout me out',
+                            intent: 'shoutout' as const,
+                            msg: `Big shout-out from ${guestName.trim() || 'your listener'} locked into ${activeChannel.name} at ${syncedCatTimeStr}!`,
+                          },
+                          {
+                            label: 'About this song',
+                            intent: 'question' as const,
+                            msg: `Tell me the vibe and story behind "${activeTrack?.title || 'this track'}" playing right now!`,
+                          },
+                          {
+                            label: 'Play fresh Zed hit',
+                            intent: 'song_request' as const,
+                            msg: `Switch it up and queue a fresh upbeat Zambian groove for us next!`,
+                          },
+                          {
+                            label: 'Vibe check',
+                            intent: 'vibe_check' as const,
+                            msg: `Checking in live on ${activeChannel.name} at ${syncedCatTimeStr} — how is the studio energy right now?`,
+                          },
+                        ]
+                    ).map((chip) => (
+                      <button
+                        key={chip.label}
+                        type="button"
+                        disabled={presenterSending}
+                        onClick={() =>
+                          void handleInteractWithPresenter({ customMessage: chip.msg, intent: chip.intent })
+                        }
+                        className="min-h-[32px] px-2.5 rounded-lg bg-white/8 border border-white/15 hover:bg-amber-400/15 hover:border-amber-400/45 text-[11px] font-semibold text-white/90 disabled:opacity-50"
+                      >
+                        {chip.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {/* Combined Interactive Presenter Dialogue + Live Mic Transcript */}
+                {(presenterChatLog.length > 0 || interviewLog.length > 0) && (
+                  <div className="max-h-36 overflow-y-auto space-y-2 rounded-xl bg-black/40 border border-white/10 p-2.5 text-xs">
+                    {presenterChatLog.map((entry) => (
+                      <div
+                        key={`p-${entry.id}`}
+                        className={`flex items-start justify-between gap-2 ${
+                          entry.speaker === 'presenter' ? 'text-amber-100' : 'text-emerald-200'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <span className="font-bold">{entry.author}: </span>
+                          <span>{entry.text}</span>
+                        </div>
+                        {entry.speaker === 'presenter' && entry.audioBase64 && (
+                          <button
+                            type="button"
+                            onClick={() => playInteractivePresenterAudio(entry.audioBase64!, entry.author)}
+                            className="h-7 w-7 rounded-lg bg-white/10 hover:bg-white/20 flex items-center justify-center shrink-0"
+                            aria-label="Replay AI presenter voice"
+                            title="Replay voice"
+                          >
+                            <Volume2 className="h-3.5 w-3.5 text-amber-300" />
+                          </button>
+                        )}
+                      </div>
+                    ))}
                     {interviewLog.map((entry) => (
-                      <div key={entry.id} className={entry.speaker === 'ai' ? 'text-sky-200' : 'text-amber-200'}>
+                      <div key={`i-${entry.id}`} className={entry.speaker === 'ai' ? 'text-sky-200' : 'text-amber-200'}>
                         <span className="font-bold">
                           {entry.speaker === 'ai' ? `${activeChannel.hostOneName}: ` : `${guestName || 'You'}: `}
                         </span>
@@ -2253,22 +3565,56 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
                   </div>
                 )}
 
-                <form onSubmit={(e) => void submitInterviewTurn(e, false)} className="flex gap-2">
+                {/* Listener Name + Message / Question / Song Request Input */}
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleInteractWithPresenter();
+                  }}
+                  className="flex flex-wrap sm:flex-nowrap items-center gap-2"
+                >
                   <input
                     type="text"
-                    value={interviewReplyText}
-                    onChange={(e) => setInterviewReplyText(e.target.value)}
-                    placeholder={`Answer ${activeChannel.hostOneName} by text...`}
-                    className="flex-1 min-h-[38px] rounded-xl bg-black/35 border border-white/15 px-3 text-xs text-white placeholder:text-white/40"
+                    value={guestName}
+                    onChange={(e) => setGuestName(e.target.value)}
+                    placeholder="Your name"
+                    disabled={liveInterviewActive}
+                    aria-label="Your on-air name"
+                    className="w-28 min-h-[42px] rounded-xl bg-black/40 border border-white/15 px-2.5 text-xs text-white placeholder:text-white/40 shrink-0"
+                  />
+                  <input
+                    type="text"
+                    value={presenterMessageText}
+                    onChange={(e) => setPresenterMessageText(e.target.value)}
+                    placeholder={`Ask ${activeChannel.hostOneName}, request a song, or send a shout-out...`}
+                    className="flex-1 min-w-[160px] min-h-[42px] rounded-xl bg-black/40 border border-white/15 px-3 text-xs text-white placeholder:text-white/45"
                   />
                   <button
                     type="submit"
-                    disabled={interviewSending}
-                    className="min-h-[38px] px-3.5 rounded-xl bg-sky-400 text-slate-950 text-xs font-bold disabled:opacity-50"
+                    disabled={presenterSending || !presenterMessageText.trim()}
+                    className="min-h-[42px] px-3.5 rounded-xl bg-gradient-to-r from-amber-400 to-orange-500 text-slate-950 text-xs font-bold flex items-center gap-1.5 shrink-0 disabled:opacity-50"
                   >
-                    {interviewSending ? 'Speaking...' : 'Reply'}
+                    <Send className="h-3.5 w-3.5" />
+                    <span>{presenterSending ? 'Replying...' : 'Talk'}</span>
                   </button>
                 </form>
+
+                {((isPodcastChannel && effectiveInteractionMode === 'ai_live_interview') ||
+                  (invitedGuest && activeChannel?.id === invitedGuest.channelId)) &&
+                  interviewLog.length === 0 &&
+                  !liveInterviewActive && (
+                    <div className="flex items-center justify-between gap-2 pt-0.5 text-[11px] text-sky-200/85">
+                      <span>Want host-led studio interview Q&A?</span>
+                      <button
+                        type="button"
+                        disabled={interviewSending}
+                        onClick={() => void submitInterviewTurn(undefined, true)}
+                        className="px-2.5 py-1 rounded-lg bg-sky-500/20 border border-sky-400/40 text-sky-100 font-semibold hover:bg-sky-500/30 disabled:opacity-50"
+                      >
+                        {interviewSending ? 'Prompting Host...' : 'Start Interview Q&A'}
+                      </button>
+                    </div>
+                  )}
               </div>
             )}
 
@@ -2279,7 +3625,10 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
             )}
 
             {/* Streaming Auto-Earn Reward Gate Bar */}
-            <div className="w-full max-w-lg rounded-2xl bg-white/5 border border-white/10 px-4 py-2.5 space-y-2">
+            <div
+              ref={autoEarnBarRef}
+              className="w-full max-w-lg rounded-2xl bg-white/5 border border-white/10 px-4 py-2.5 space-y-2"
+            >
               <div className="flex items-center justify-between gap-2 text-xs">
                 <div className="flex items-center gap-2.5">
                   <span className="text-white/90 font-semibold">
@@ -2384,6 +3733,8 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
                   {channels.map((ch) => {
                     const selected = ch.id === activeChannel?.id;
+                    const chSchedule = getSyncedChannelScheduleBlock(ch.slug);
+                    const chIsLiveNow = Boolean(chSchedule && chSchedule.hourIndex === syncedCatHour);
                     const hosts =
                       ch.interactionMode === 'ai_live_interview'
                         ? `${ch.hostOneName} (Interviews You)`
@@ -2427,6 +3778,21 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
                                   : 'AI+AI Podcast'}
                               </span>
                             </div>
+                            {chSchedule && (
+                              <div className="absolute bottom-2 left-2.5 right-2.5 flex items-center justify-between text-[10px] font-mono-num">
+                                <span
+                                  className={`px-2 py-0.5 rounded-md border backdrop-blur-sm font-bold ${
+                                    chIsLiveNow
+                                      ? 'bg-emerald-500/30 border-emerald-400/60 text-emerald-100'
+                                      : 'bg-black/65 border-white/15 text-amber-200'
+                                  }`}
+                                >
+                                  {chIsLiveNow
+                                    ? `LIVE NOW · ${chSchedule.timeWindowLabel}`
+                                    : `Clock ${syncedCatTimeStr} · Slot ${chSchedule.timeWindowLabel}`}
+                                </span>
+                              </div>
+                            )}
                           </div>
                           <div className="p-3.5 space-y-1.5 flex-1 flex flex-col justify-between w-full">
                             <div>
@@ -2512,7 +3878,7 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
                             const firstId = plTracks[0];
                             const foundIdx = rotationTracks.findIndex((t) => t.id === firstId);
                             if (foundIdx >= 0) {
-                              const baseIdx = Math.floor((data.secondsIntoHour % 1800) / 180) % rotationTracks.length;
+                              const baseIdx = Math.floor((syncedSecondsIntoHour % 1800) / 180) % rotationTracks.length;
                               setTrackOffset(foundIdx - baseIdx);
                             }
                             setDeckIndex(0);
@@ -2556,7 +3922,7 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
                         activeChannelIdRef.current = musicMixChannel.id;
                         setSelectedChannelId(musicMixChannel.id);
                       }
-                      const baseIdx = Math.floor((data.secondsIntoHour % 1800) / 180) % rotationTracks.length;
+                      const baseIdx = Math.floor((syncedSecondsIntoHour % 1800) / 180) % rotationTracks.length;
                       setTrackOffset(idx - baseIdx);
                       setDeckIndex(0);
                       setRadioView('playing');
@@ -2583,32 +3949,50 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
                   </button>
                 ))}
 
-                {(data.radio.adverts || []).map((ad, idx) => (
-                  <button
-                    key={ad.id}
-                    type="button"
-                    onClick={() => {
-                      setDeckIndex(1 + idx);
-                      setRadioView('playing');
-                    }}
-                    className="group relative aspect-[3/4] rounded-2xl overflow-hidden border border-orange-400/30 text-left"
-                  >
-                    <img
-                      src={ad.imageUrl}
-                      alt={ad.title}
-                      referrerPolicy="no-referrer"
-                      className="h-full w-full object-cover group-hover:scale-105 transition-transform duration-300"
-                    />
-                    <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/25 to-transparent" />
-                    <span className="absolute top-2.5 left-2.5 rounded-lg bg-orange-500/90 px-2 py-0.5 text-[10px] font-bold text-slate-950">
-                      {ad.claimCode ? `Code ${ad.claimCode}` : 'Sponsor'}
-                    </span>
-                    <div className="absolute bottom-3 inset-x-3">
-                      <div className="font-display text-sm font-bold text-white truncate">{ad.title}</div>
-                      <div className="text-[11px] text-orange-200 truncate">{ad.brandName}</div>
-                    </div>
-                  </button>
-                ))}
+                {correlatedAdverts.map(({ advert: ad, score, matchedLabel }, idx) => {
+                  const galleryCount = getAdvertGalleryImages(ad).length;
+                  const slideOffset = isPodcastChannel || activeTrack ? 1 + idx : idx;
+                  return (
+                    <button
+                      key={ad.id}
+                      type="button"
+                      onClick={() => {
+                        setDeckIndex(slideOffset);
+                        setRadioView('playing');
+                      }}
+                      className={`group relative aspect-[3/4] rounded-2xl overflow-hidden border text-left ${
+                        score >= 15 ? 'border-emerald-400/50' : 'border-orange-400/30'
+                      }`}
+                    >
+                      <img
+                        src={ad.imageUrl}
+                        alt={ad.title}
+                        referrerPolicy="no-referrer"
+                        className="h-full w-full object-cover group-hover:scale-105 transition-transform duration-300"
+                      />
+                      <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/25 to-transparent" />
+                      <div className="absolute top-2.5 inset-x-2.5 flex items-center justify-between gap-1">
+                        <span className="rounded-lg bg-orange-500/90 px-2 py-0.5 text-[10px] font-bold text-slate-950 truncate">
+                          {ad.claimCode ? `Code ${ad.claimCode}` : 'Sponsor'}
+                        </span>
+                        {galleryCount > 1 && (
+                          <span className="rounded-lg bg-black/70 border border-white/20 px-1.5 py-0.5 text-[10px] font-mono-num text-white shrink-0">
+                            {galleryCount} pics
+                          </span>
+                        )}
+                      </div>
+                      <div className="absolute bottom-3 inset-x-3 space-y-0.5">
+                        {score >= 15 && matchedLabel && (
+                          <div className="text-[10px] font-semibold text-emerald-300 truncate">
+                            Synced · {matchedLabel}
+                          </div>
+                        )}
+                        <div className="font-display text-sm font-bold text-white truncate">{ad.title}</div>
+                        <div className="text-[11px] text-orange-200 truncate">{ad.brandName}</div>
+                      </div>
+                    </button>
+                  );
+                })}
               </div>
             </div>
           </div>
@@ -2623,10 +4007,22 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
                 <span>Live comments & shout-outs</span>
               </div>
 
-              {show && show.shoutouts.length > 0 && (
-                <div className="rounded-2xl bg-orange-500/10 border border-orange-400/20 px-3.5 py-2.5 text-xs text-orange-200 flex items-start gap-2">
-                  <Sparkles className="h-4 w-4 shrink-0 mt-0.5 text-orange-400" />
-                  <span>On-air shout-outs: {show.shoutouts.join(' · ')}</span>
+              {liveShoutouts.length > 0 && (
+                <div className="rounded-2xl bg-orange-500/10 border border-orange-400/20 px-3.5 py-2.5 text-xs text-orange-200 space-y-1">
+                  <div className="flex items-center justify-between gap-2 font-bold text-orange-300">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Sparkles className="h-3.5 w-3.5" />
+                      <span>Live On-Air Shout-Outs</span>
+                    </span>
+                    <span className="font-mono-num text-[11px] text-amber-200">{syncedCatClockFullStr}</span>
+                  </div>
+                  <div className="space-y-1 max-h-28 overflow-y-auto">
+                    {liveShoutouts.map((s, idx) => (
+                      <div key={idx} className="text-[11px] text-orange-100/90 leading-snug">
+                        • {s}
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
 
@@ -2734,6 +4130,416 @@ export const RadioTab = forwardRef<RadioControllerHandle, RadioTabProps>(({
           </button>
         </div>
       </footer>
+
+      {/* ==================== FULL-SCREEN BROADCAST CLOCK & VERIFIED FACTS OVERLAY ==================== */}
+      {showClockPanel && data.broadcast24h && activeCatScheduleBlock && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="24-Hour Broadcast Clock & Verified Facts"
+          className="fixed inset-0 z-[65] bg-[#0B0912]/97 backdrop-blur-2xl flex flex-col justify-between text-white overflow-y-auto"
+        >
+          <div className="w-full max-w-4xl mx-auto px-5 pt-5 pb-3 flex items-center justify-between gap-3 border-b border-white/10">
+            <div>
+              <div className="text-xs font-bold uppercase tracking-wider text-amber-300 flex items-center gap-2">
+                <Clock className="h-4 w-4" />
+                <span>{data.broadcast24h.packDate} · Live Synchronized CAT</span>
+              </div>
+              <h2 className="font-display text-lg sm:text-xl font-extrabold text-white mt-0.5">
+                {activeCatScheduleBlock.showTitle} ({activeCatScheduleBlock.hostsLabel})
+              </h2>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowClockPanel(false)}
+              className="min-h-[44px] min-w-[44px] px-3 rounded-2xl bg-white/10 hover:bg-white/20 border border-white/15 flex items-center justify-center gap-1.5 text-xs font-bold"
+              aria-label="Close broadcast clock"
+            >
+              <X className="h-4 w-4" />
+              <span>Close</span>
+            </button>
+          </div>
+
+          <div className="flex-1 w-full max-w-4xl mx-auto px-5 py-6 space-y-6">
+            <div className="rounded-3xl bg-white/[0.04] border border-amber-400/25 p-5 flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <div className="text-xs text-white/60 uppercase tracking-wider font-semibold">Lusaka Studio Clock</div>
+                <div className="font-mono-num text-3xl sm:text-4xl font-extrabold text-amber-300 mt-1">
+                  {syncedCatClockFullStr}
+                </div>
+                <div className="text-xs text-white/75 mt-1">
+                  Slot {activeCatScheduleBlock.timeWindowLabel} · {activeCatScheduleBlock.languageFocus}
+                </div>
+              </div>
+              {activeCatScheduleBlock.isVoiceTrack && (
+                <span className="px-3 py-1.5 rounded-xl bg-sky-500/20 border border-sky-400/35 text-xs font-bold text-sky-200">
+                  Voice-Track Rotation
+                </span>
+              )}
+            </div>
+
+            <div className="space-y-3">
+              <div className="text-xs font-bold uppercase tracking-wider text-white/60">
+                60-Minute Broadcast Clock &amp; Ad Pods
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {data.broadcast24h.sixtyMinClock.map((seg) => {
+                  const isActiveSlice = activeClockSlice?.id === seg.id;
+                  return (
+                    <div
+                      key={seg.id}
+                      className={`rounded-2xl border p-3.5 text-xs ${
+                        isActiveSlice
+                          ? 'bg-emerald-500/15 border-emerald-400/60 text-emerald-100 shadow-lg'
+                          : seg.kind === 'ad_pod'
+                          ? 'bg-amber-500/10 border-amber-400/25 text-amber-100/90'
+                          : 'bg-white/5 border-white/10 text-white/80'
+                      }`}
+                    >
+                      <span className="font-mono-num font-bold">{seg.window}</span> · {seg.label}
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="text-xs text-white/65 font-mono-num">
+                Pods — A: {activeCatScheduleBlock.podA} | B: {activeCatScheduleBlock.podB} | C: {activeCatScheduleBlock.podC}
+              </div>
+            </div>
+
+            <div className="space-y-3 border-t border-white/10 pt-5">
+              <div className="text-xs font-bold uppercase tracking-wider text-emerald-300 flex items-center gap-1.5">
+                <ShieldCheck className="h-4 w-4" />
+                <span>Verified Zambian Facts On Air</span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {data.broadcast24h.verifiedFacts.map((fact) => (
+                  <div key={fact.id} className="rounded-2xl bg-white/[0.04] border border-white/10 p-3.5 text-xs text-white/85 leading-relaxed">
+                    <div className="font-bold text-amber-200 mb-1">{fact.headline}</div>
+                    <div>{fact.body}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div className="w-full max-w-4xl mx-auto px-5 pb-6">
+            <button
+              type="button"
+              onClick={() => setShowClockPanel(false)}
+              className="w-full min-h-[48px] rounded-2xl bg-white/10 hover:bg-white/15 border border-white/15 text-sm font-bold text-white"
+            >
+              Return to Live Player
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== FULL-SCREEN LIVE CALL-IN STUDIO OVERLAY ==================== */}
+      {callOverlayOpen && activeChannel && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Zoin Live Studio Call-In"
+          className="fixed inset-0 z-[70] bg-[#090710]/98 backdrop-blur-2xl flex flex-col justify-between text-white overflow-y-auto"
+        >
+          {/* Studio Top Status Header */}
+          <header className="w-full max-w-4xl mx-auto px-4 sm:px-6 pt-4 pb-3 flex items-center justify-between gap-3 border-b border-white/10 shrink-0">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1 text-[11px] font-extrabold uppercase tracking-wider shrink-0 ${
+                  callPhase === 'on_air'
+                    ? 'bg-emerald-500/25 border border-emerald-400/60 text-emerald-200'
+                    : callPhase === 'ringing'
+                    ? 'bg-amber-500/25 border border-amber-400/60 text-amber-200'
+                    : 'bg-rose-500/25 border border-rose-400/60 text-rose-200'
+                }`}
+              >
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    callPhase === 'on_air'
+                      ? 'bg-emerald-400 animate-pulse'
+                      : callPhase === 'ringing'
+                      ? 'bg-amber-400 animate-ping'
+                      : 'bg-rose-400'
+                  }`}
+                />
+                <span>
+                  {callPhase === 'on_air'
+                    ? 'On Air'
+                    : callPhase === 'ringing'
+                    ? 'Calling Studio'
+                    : callPhase === 'reconnecting'
+                    ? 'Reconnecting'
+                    : 'Line Interrupted'}
+                </span>
+              </span>
+              <span className="font-mono-num text-xs font-bold text-amber-200 truncate">
+                {syncedCatClockFullStr}
+                {callPhase === 'on_air' &&
+                  ` · ${String(Math.floor(callElapsedSec / 60)).padStart(2, '0')}:${String(
+                    callElapsedSec % 60
+                  ).padStart(2, '0')}`}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setCallOverlayOpen(false)}
+                className="min-h-[40px] px-3 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-semibold text-white"
+              >
+                Minimize View
+              </button>
+              <button
+                type="button"
+                onClick={() => stopLiveInterview(true)}
+                className="min-h-[40px] px-3.5 rounded-xl bg-rose-500 hover:bg-rose-400 text-white text-xs font-bold flex items-center gap-1.5"
+              >
+                <PhoneOff className="h-3.5 w-3.5" />
+                <span>End Call</span>
+              </button>
+            </div>
+          </header>
+
+          {/* Studio Main Stage */}
+          <div className="flex-1 w-full max-w-3xl mx-auto px-4 sm:px-6 py-5 flex flex-col justify-between space-y-5">
+            {/* Caller <-> Presenter Live Visual Card */}
+            <div className="rounded-3xl bg-gradient-to-br from-white/[0.06] to-white/[0.02] border border-white/15 p-5 sm:p-6 text-center space-y-4 shadow-2xl">
+              <div className="flex items-center justify-center gap-5 sm:gap-8">
+                {/* Caller Node */}
+                <div className="flex flex-col items-center space-y-1.5">
+                  <div className="relative flex items-center justify-center">
+                    {!micMuted && micLevel > 10 && callPhase === 'on_air' && (
+                      <div className="absolute -inset-2 rounded-full border-2 border-emerald-400/50 animate-ping" />
+                    )}
+                    <div className="h-16 w-16 sm:h-20 sm:w-20 rounded-full bg-emerald-500/20 border-2 border-emerald-400/60 flex items-center justify-center text-emerald-200">
+                      {micMuted ? <MicOff className="h-7 w-7 text-rose-300" /> : <Mic className="h-7 w-7" />}
+                    </div>
+                  </div>
+                  <div className="text-xs font-bold text-white truncate max-w-[110px]">
+                    {guestName.trim() || 'You (Caller)'}
+                  </div>
+                  <div className="w-20 h-1.5 rounded-full bg-white/10 overflow-hidden">
+                    <div
+                      className="h-full bg-emerald-400 transition-all duration-100"
+                      style={{ width: `${micMuted ? 0 : micLevel}%` }}
+                    />
+                  </div>
+                </div>
+
+                {/* Signal Bridge */}
+                <div className="flex flex-col items-center gap-1">
+                  <PhoneCall
+                    className={`h-6 w-6 ${
+                      callPhase === 'ringing'
+                        ? 'text-amber-300 animate-bounce'
+                        : callPhase === 'on_air'
+                        ? 'text-emerald-300'
+                        : 'text-rose-300'
+                    }`}
+                  />
+                  <span className="text-[10px] font-mono-num uppercase tracking-wider text-white/60">
+                    {callPhase === 'ringing' ? 'Ringing...' : callPhase === 'on_air' ? 'Studio Line 1' : 'Signal Check'}
+                  </span>
+                </div>
+
+                {/* Studio Presenter Node */}
+                <div className="flex flex-col items-center space-y-1.5">
+                  <div className="relative flex items-center justify-center">
+                    {hostSpeaking && (
+                      <div className="absolute -inset-2 rounded-full border-2 border-amber-400/65 animate-ping" />
+                    )}
+                    <img
+                      src={currentCoverImageUrl}
+                      alt={activeHostsText}
+                      referrerPolicy="no-referrer"
+                      className="h-16 w-16 sm:h-20 sm:w-20 rounded-full object-cover border-2 border-amber-400/70 shadow-lg"
+                    />
+                  </div>
+                  <div className="text-xs font-bold text-amber-200 truncate max-w-[130px]">{activeHostsText}</div>
+                  <div className="text-[10px] text-white/60">
+                    {hostSpeaking ? 'Presenter Speaking' : callPhase === 'ringing' ? 'Answering...' : 'Listening Live'}
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <div className="text-sm sm:text-base font-bold text-white">
+                  {liveStatusText || `${activeChannel.name} · ${activeHostsText}`}
+                </div>
+                <div className="text-xs text-white/65 mt-1">
+                  {isPlaying
+                    ? `Radio continues softly in background (${Math.round(bgRadioVol * 100)}% volume) so you stay synced with "${currentTitle}"`
+                    : 'Background radio is currently paused — tap below if you want the station bed playing softly behind your call'}
+                </div>
+              </div>
+
+              {/* Background Radio Ducking Volume Controls (Zero Pause!) */}
+              <div className="rounded-2xl bg-black/40 border border-white/10 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={togglePlay}
+                    className="min-h-[36px] px-3 rounded-xl bg-amber-400/20 border border-amber-400/40 text-amber-200 font-bold flex items-center gap-1.5"
+                  >
+                    {isPlaying ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+                    <span>{isPlaying ? 'Radio Streaming' : 'Play Radio Bed'}</span>
+                  </button>
+                  <span className="text-white/60 hidden sm:inline">Background Bed:</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {[
+                    { label: 'Studio 14%', val: 0.14, icon: Volume1 },
+                    { label: 'Whisper 6%', val: 0.06, icon: Volume1 },
+                    { label: 'Bed Off', val: 0, icon: VolumeX },
+                  ].map((opt) => {
+                    const Icon = opt.icon;
+                    const active = Math.abs(bgRadioVol - opt.val) < 0.02;
+                    return (
+                      <button
+                        key={opt.label}
+                        type="button"
+                        onClick={() => {
+                          setBgRadioVol(opt.val);
+                          bgRadioVolRef.current = opt.val;
+                          if (isPlayingRef.current) setBackgroundRadioDuck(opt.val);
+                        }}
+                        className={`min-h-[34px] px-2.5 rounded-lg border text-[11px] font-semibold flex items-center gap-1 ${
+                          active
+                            ? 'bg-emerald-500/25 border-emerald-400/60 text-emerald-200'
+                            : 'bg-white/5 border-white/10 text-white/70 hover:text-white'
+                        }`}
+                      >
+                        <Icon className="h-3 w-3" />
+                        <span>{opt.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {liveCallError && (
+                <div className="rounded-2xl bg-rose-500/15 border border-rose-400/40 p-3 text-xs text-rose-100 flex flex-wrap items-center justify-between gap-2 text-left">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <WifiOff className="h-4 w-4 text-rose-300 shrink-0" />
+                    <span>{liveCallError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      stopLiveInterview(false);
+                      void startLiveInterview();
+                    }}
+                    className="min-h-[36px] px-3 rounded-xl bg-amber-400 text-slate-950 font-bold flex items-center gap-1.5 shrink-0"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    <span>Reconnect Line</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Live Transcript Feed */}
+            <div className="rounded-3xl bg-white/[0.04] border border-white/10 p-4 space-y-2.5 max-h-56 overflow-y-auto">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-white/55 flex items-center justify-between">
+                <span>Live Studio Transcript</span>
+                <span className="font-mono-num text-emerald-300">{syncedCatClockFullStr}</span>
+              </div>
+              {interviewLog.length === 0 ? (
+                <p className="text-xs text-white/55">
+                  {callPhase === 'ringing'
+                    ? `Connecting you to ${activeHostsText}... speak naturally as soon as the presenter picks up.`
+                    : `You're live on air with ${activeHostsText}! Speak into your mic or send an instant live shout-out below.`}
+                </p>
+              ) : (
+                interviewLog.map((entry) => (
+                  <div
+                    key={entry.id}
+                    className={`rounded-xl px-3 py-2 text-xs ${
+                      entry.speaker === 'ai'
+                        ? 'bg-amber-400/10 border border-amber-400/20 text-amber-100'
+                        : 'bg-emerald-500/10 border border-emerald-400/20 text-emerald-100'
+                    }`}
+                  >
+                    <span className="font-bold">
+                      {entry.speaker === 'ai' ? `${activeChannel.hostOneName}: ` : `${guestName || 'You'}: `}
+                    </span>
+                    <span>{entry.text}</span>
+                  </div>
+                ))
+              )}
+            </div>
+
+            {/* Live Instant Shout-Out & On-Air Message Controls */}
+            <div className="space-y-2.5">
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!liveShoutoutInput.trim()) return;
+                  const txt = liveShoutoutInput.trim();
+                  setLiveShoutoutInput('');
+                  void dispatchLiveShoutout(txt);
+                }}
+                className="flex flex-wrap sm:flex-nowrap gap-2"
+              >
+                <input
+                  type="text"
+                  value={liveShoutoutInput}
+                  onChange={(e) => setLiveShoutoutInput(e.target.value)}
+                  placeholder={`Send instant live shout-out or message to ${activeChannel.hostOneName}...`}
+                  className="flex-1 min-w-[200px] min-h-[46px] rounded-2xl bg-white/5 border border-white/15 px-3.5 text-xs text-white placeholder:text-white/45"
+                />
+                <button
+                  type="button"
+                  onClick={() =>
+                    void dispatchLiveShoutout(
+                      `Exact ${syncedCatClockFullStr} live time check shout-out from ${
+                        guestName.trim() || 'Lusaka Caller'
+                      } on ${activeChannel.name}!`
+                    )
+                  }
+                  className="min-h-[46px] px-3.5 rounded-2xl bg-amber-400/20 border border-amber-400/45 text-amber-200 text-xs font-bold flex items-center gap-1.5 shrink-0"
+                >
+                  <Clock className="h-3.5 w-3.5" />
+                  <span>Time Shout</span>
+                </button>
+                <button
+                  type="submit"
+                  disabled={!liveShoutoutInput.trim()}
+                  className="min-h-[46px] px-4 rounded-2xl bg-gradient-to-r from-emerald-400 to-amber-400 text-slate-950 text-xs font-extrabold flex items-center gap-1.5 shrink-0 disabled:opacity-50"
+                >
+                  <Send className="h-3.5 w-3.5" />
+                  <span>Go Live</span>
+                </button>
+              </form>
+
+              {/* Bottom Call Action Bar */}
+              <div className="grid grid-cols-2 gap-3 pt-1 pb-safe">
+                <button
+                  type="button"
+                  onClick={() => setMicMuted((m) => !m)}
+                  className={`min-h-[52px] rounded-2xl border font-bold text-sm flex items-center justify-center gap-2 ${
+                    micMuted
+                      ? 'bg-amber-500/20 border-amber-400/50 text-amber-200'
+                      : 'bg-white/10 border-white/20 text-white hover:bg-white/15'
+                  }`}
+                >
+                  {micMuted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4 text-emerald-300" />}
+                  <span>{micMuted ? 'Unmute Mic' : 'Mute Mic'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => stopLiveInterview(true)}
+                  className="min-h-[52px] rounded-2xl bg-rose-500 hover:bg-rose-400 text-white font-extrabold text-sm flex items-center justify-center gap-2 shadow-lg shadow-rose-500/25"
+                >
+                  <PhoneOff className="h-4 w-4" />
+                  <span>Hang Up &amp; Return</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 });

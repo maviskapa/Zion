@@ -7,6 +7,16 @@ import { DatabaseSync } from 'node:sqlite';
 
 const execFileAsync = promisify(execFile);
 
+export interface EmbeddedAudioMeta {
+  title?: string;
+  artistName?: string;
+  albumName?: string;
+  genre?: string;
+  releaseYear?: number;
+  bpm?: number;
+  coverImageUrl?: string;
+}
+
 export interface OptimizedAudioResult {
   audioUrl: string;
   lowDataAudioUrl: string | null;
@@ -15,6 +25,99 @@ export interface OptimizedAudioResult {
   optimizedBytes: number;
   lowDataBytes: number | null;
   optimized: boolean;
+  embeddedMeta?: EmbeddedAudioMeta;
+}
+
+export async function extractEmbeddedAudioMetadata(
+  filePath: string,
+  uploadsDir: string
+): Promise<EmbeddedAudioMeta> {
+  const out: EmbeddedAudioMeta = {};
+  try {
+    const { stdout } = await execFileAsync(
+      'ffprobe',
+      ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', filePath],
+      { timeout: 10000 }
+    );
+    const parsed = JSON.parse(stdout || '{}') as {
+      format?: { tags?: Record<string, string> };
+      streams?: Array<{
+        index?: number;
+        codec_type?: string;
+        codec_name?: string;
+        disposition?: { attached_pic?: number };
+        tags?: Record<string, string>;
+      }>;
+    };
+
+    const rawTags: Record<string, string> = {};
+    const collectTags = (src?: Record<string, string>) => {
+      if (!src) return;
+      for (const [k, v] of Object.entries(src)) {
+        if (typeof v === 'string' && v.trim()) {
+          rawTags[k.toLowerCase()] = v.trim();
+        }
+      }
+    };
+    collectTags(parsed.format?.tags);
+    for (const s of parsed.streams || []) {
+      collectTags(s.tags);
+    }
+
+    if (rawTags.title) out.title = rawTags.title;
+    const artistVal = rawTags.artist || rawTags.album_artist || rawTags.performer || rawTags.composer;
+    if (artistVal) out.artistName = artistVal;
+    if (rawTags.album) out.albumName = rawTags.album;
+    if (rawTags.genre) out.genre = rawTags.genre;
+
+    const yearRaw = rawTags.date || rawTags.year || rawTags.tyer || rawTags.tdrc;
+    if (yearRaw) {
+      const m = /(19[5-9]\d|20\d{2}|2100)/.exec(yearRaw);
+      if (m) out.releaseYear = Number.parseInt(m[1], 10);
+    }
+
+    const bpmRaw = rawTags.bpm || rawTags.tbpm || rawTags.tmpo;
+    if (bpmRaw) {
+      const bpmNum = Math.round(Number.parseFloat(bpmRaw));
+      if (Number.isFinite(bpmNum) && bpmNum >= 55 && bpmNum <= 220) {
+        out.bpm = bpmNum;
+      }
+    }
+
+    const picStream = (parsed.streams || []).find(
+      (s) =>
+        s.codec_type === 'video' &&
+        (s.disposition?.attached_pic === 1 ||
+          s.codec_name === 'mjpeg' ||
+          s.codec_name === 'png' ||
+          s.codec_name === 'webp')
+    );
+
+    if (picStream) {
+      const resolvedUploads = path.resolve(uploadsDir);
+      const coversDir = path.join(resolvedUploads, 'covers');
+      fs.mkdirSync(coversDir, { recursive: true });
+      const covFilename = `cov_${crypto.randomUUID()}.jpg`;
+      const covPath = path.join(coversDir, covFilename);
+      try {
+        await execFileAsync(
+          'ffmpeg',
+          ['-y', '-i', filePath, '-map', `0:${picStream.index ?? 'v:0'}`, '-frames:v', '1', '-q:v', '2', covPath],
+          { timeout: 10000 }
+        );
+        if (fs.existsSync(covPath) && fs.statSync(covPath).size > 512) {
+          out.coverImageUrl = `/uploads/covers/${covFilename}`;
+        } else {
+          fs.rmSync(covPath, { force: true });
+        }
+      } catch {
+        fs.rmSync(covPath, { force: true });
+      }
+    }
+  } catch {
+    // Non-fatal if metadata extraction fails
+  }
+  return out;
 }
 
 export async function probeAudioDurationSec(filePath: string): Promise<number | null> {
@@ -39,7 +142,7 @@ export async function optimizeAudioForStreaming(
   const resolvedUploads = path.resolve(uploadsDir);
   const inputPath = path.resolve(resolvedUploads, cleanRel);
 
-  if (!inputPath.startsWith(resolvedUploads) || !fs.existsSync(inputPath)) {
+  if (!inputPath.startsWith(resolvedUploads + path.sep) || !fs.existsSync(inputPath)) {
     return {
       audioUrl: sourcePublicUrl,
       lowDataAudioUrl: null,
@@ -52,7 +155,10 @@ export async function optimizeAudioForStreaming(
   }
 
   const originalBytes = fs.statSync(inputPath).size;
-  const durationSec = await probeAudioDurationSec(inputPath);
+  const [durationSec, embeddedMeta] = await Promise.all([
+    probeAudioDurationSec(inputPath),
+    extractEmbeddedAudioMetadata(inputPath, uploadsDir),
+  ]);
   if (originalBytes < 4096 || durationSec === null) {
     return {
       audioUrl: sourcePublicUrl,
@@ -62,6 +168,7 @@ export async function optimizeAudioForStreaming(
       optimizedBytes: originalBytes,
       lowDataBytes: null,
       optimized: false,
+      embeddedMeta,
     };
   }
 
@@ -74,7 +181,7 @@ export async function optimizeAudioForStreaming(
   const lowPath = path.join(musicDir, lowFilename);
 
   try {
-    // Standard 64kbps AAC-LC stereo fast-start stream (strips bloated embedded ID3 art)
+    // Standard 64kbps AAC-LC stereo fast-start stream with EBU R128 broadcast loudness normalization and preserved tags
     await execFileAsync(
       'ffmpeg',
       [
@@ -83,7 +190,9 @@ export async function optimizeAudioForStreaming(
         inputPath,
         '-vn',
         '-map_metadata',
-        '-1',
+        '0',
+        '-af',
+        'loudnorm=I=-16:TP=-1.5:LRA=11',
         '-c:a',
         'aac',
         '-b:a',
@@ -108,7 +217,9 @@ export async function optimizeAudioForStreaming(
         inputPath,
         '-vn',
         '-map_metadata',
-        '-1',
+        '0',
+        '-af',
+        'loudnorm=I=-16:TP=-1.5:LRA=11',
         '-c:a',
         'aac',
         '-b:a',
@@ -150,6 +261,7 @@ export async function optimizeAudioForStreaming(
         optimizedBytes: finalStdBytes,
         lowDataBytes: lowBytes,
         optimized: true,
+        embeddedMeta,
       };
     }
 
@@ -168,6 +280,7 @@ export async function optimizeAudioForStreaming(
     optimizedBytes: originalBytes,
     lowDataBytes: null,
     optimized: false,
+    embeddedMeta,
   };
 }
 

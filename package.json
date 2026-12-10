@@ -8,7 +8,7 @@
     "start": "NODE_ENV=production tsx server/entry.ts",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "tsx --test server/ledger.test.ts server/receiptSecurity.test.ts server/uploadPersistence.test.ts server/storage.test.ts",
+    "test": "tsx --test server/ledger.test.ts server/receiptSecurity.test.ts server/uploadPersistence.test.ts server/storage.test.ts server/musicSchedule.test.ts server/musicCatalog.test.ts server/broadcastSchedulePack.test.ts server/liveStreams.test.ts",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"
   },

@@ -117,11 +117,15 @@ export interface CatClockSnapshot {
   scheduleBlocks: CatScheduleBlock[];
 }
 
-export function getCatClockSnapshot(now = new Date()): CatClockSnapshot {
+export function getCatClockSnapshot(now = new Date(), catHourOverride?: number | null): CatClockSnapshot {
   // Lusaka CAT is strictly UTC+2 year-round
   const catMs = now.getTime() + 2 * 3600_000;
   const catDate = new Date(catMs);
-  const catHour = catDate.getUTCHours();
+  const actualHour = catDate.getUTCHours();
+  const catHour =
+    typeof catHourOverride === 'number' && Number.isInteger(catHourOverride) && catHourOverride >= 0 && catHourOverride <= 23
+      ? catHourOverride
+      : actualHour;
   const catMin = catDate.getUTCMinutes();
   const catTimeStr = `${String(catHour).padStart(2, '0')}:${String(catMin).padStart(2, '0')} CAT`;
 

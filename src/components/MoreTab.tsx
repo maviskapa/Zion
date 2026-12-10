@@ -17,11 +17,16 @@ import {
   Sparkles,
   Share2,
   AlertTriangle,
+  Pencil,
+  Trash2,
+  Check,
+  X,
 } from 'lucide-react';
 import { BootstrapResponse, Language, Track } from '../types';
 import { formatKwacha } from '../i18n';
 import { TrackCoverArt } from './ArtworkMotifs';
 import { usePWAInstall } from '../hooks/usePWAInstall';
+import { CANONICAL_MUSIC_GENRES } from '../../shared/musicGenres';
 
 function readFileDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -72,13 +77,30 @@ export const MoreTab: React.FC<MoreTabProps> = ({
   const [uploadTitle, setUploadTitle] = useState('');
   const [uploadArtist, setUploadArtist] = useState('');
   const [uploadCity, setUploadCity] = useState('Lusaka');
-  const [uploadGenre, setUploadGenre] = useState('Zed Afro-Pop');
+  const [uploadGenre, setUploadGenre] = useState<string>(CANONICAL_MUSIC_GENRES[0]);
+  const [uploadReleaseYear, setUploadReleaseYear] = useState('');
+  const [uploadRightsOwner, setUploadRightsOwner] = useState('');
+  const [uploadIsExplicit, setUploadIsExplicit] = useState(false);
   const [uploadAudioFile, setUploadAudioFile] = useState<File | null>(null);
   const [uploadAudioName, setUploadAudioName] = useState<string>('');
   const [uploadCoverDataUrl, setUploadCoverDataUrl] = useState<string>('');
   const [generateAiCover, setGenerateAiCover] = useState(true);
   const [createPromoPlaylistTitle, setCreatePromoPlaylistTitle] = useState('');
   const [uploadingMusic, setUploadingMusic] = useState(false);
+
+  // My Uploaded Tracks self-management state
+  const [editingTrackId, setEditingTrackId] = useState<number | null>(null);
+  const [editTitle, setEditTitle] = useState('');
+  const [editArtist, setEditArtist] = useState('');
+  const [editCity, setEditCity] = useState('');
+  const [editGenre, setEditGenre] = useState<string>(CANONICAL_MUSIC_GENRES[0]);
+  const [editReleaseYear, setEditReleaseYear] = useState('');
+  const [editRightsOwner, setEditRightsOwner] = useState('');
+  const [editIsExplicit, setEditIsExplicit] = useState(false);
+  const [editCoverDataUrl, setEditCoverDataUrl] = useState('');
+  const [savingTrackId, setSavingTrackId] = useState<number | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+  const [deletingTrackId, setDeletingTrackId] = useState<number | null>(null);
 
   // Playlist & Playlist Album Cover state
   const [playlistTitle, setPlaylistTitle] = useState('');
@@ -93,6 +115,7 @@ export const MoreTab: React.FC<MoreTabProps> = ({
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
 
   const user = data.userData?.user || null;
+  const myTracks = data.userData?.myTracks || [];
   const gbuzzPerKwacha = Number(data.settings.gbuzz_per_kwacha || 10);
   const minTip = Number(data.settings.artist_tip_min_gbuzz || 5);
   const cardSurface = lowData ? 'glass-card-lowdata' : 'glass-card';
@@ -166,37 +189,45 @@ export const MoreTab: React.FC<MoreTabProps> = ({
   const handleUploadLocalMusic = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!token || !user) { onOpenAuth('login'); return; }
+    if (!uploadAudioFile) {
+      setTipFeedback({ type: 'err', text: 'Please select an audio file (MP3, WAV, M4A, or OGG) to upload.' });
+      return;
+    }
     setTipFeedback(null);
     setUploadingMusic(true);
     try {
-      let audioUrl: string | undefined;
-      let lowDataAudioUrl: string | undefined;
-      let durationSec: number | undefined;
-      let audioSizeBytes: number | undefined;
-      let lowDataSizeBytes: number | undefined;
-
-      if (uploadAudioFile) {
-        const upRes = await fetch('/api/media/upload', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'Content-Type': 'application/octet-stream',
-            'x-upload-folder': 'music',
-            'x-file-name': encodeURIComponent(uploadAudioFile.name),
-            'x-mime-type': uploadAudioFile.type || 'application/octet-stream',
-          },
-          body: uploadAudioFile,
-        });
-        const upOut = await upRes.json();
-        if (!upRes.ok || !upOut.url) {
-          throw new Error(upOut.error || 'Failed to upload & optimize audio');
-        }
-        audioUrl = upOut.url;
-        lowDataAudioUrl = upOut.lowDataUrl || undefined;
-        durationSec = upOut.durationSec || undefined;
-        audioSizeBytes = upOut.optimizedBytes || undefined;
-        lowDataSizeBytes = upOut.lowDataBytes || undefined;
+      const upRes = await fetch('/api/media/upload', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/octet-stream',
+          'x-upload-folder': 'music',
+          'x-file-name': encodeURIComponent(uploadAudioFile.name),
+          'x-mime-type': uploadAudioFile.type || 'application/octet-stream',
+        },
+        body: uploadAudioFile,
+      });
+      const upOut = await upRes.json();
+      if (!upRes.ok || !upOut.url) {
+        throw new Error(upOut.error || 'Failed to upload & optimize audio');
       }
+
+      const audioUrl = upOut.url as string;
+      const lowDataAudioUrl = (upOut.lowDataUrl as string | undefined) || undefined;
+      const durationSec = (upOut.durationSec as number | undefined) || undefined;
+      const audioSizeBytes = (upOut.optimizedBytes as number | undefined) || undefined;
+      const lowDataSizeBytes = (upOut.lowDataBytes as number | undefined) || undefined;
+      const audioSha256 = (upOut.audioSha256 as string | undefined) || undefined;
+      const embeddedMeta = (upOut.embeddedMeta as {
+        coverImageUrl?: string;
+        releaseYear?: number;
+        bpm?: number;
+        albumName?: string;
+      } | null) || null;
+
+      const parsedYear = uploadReleaseYear.trim()
+        ? Number(uploadReleaseYear.trim())
+        : embeddedMeta?.releaseYear;
 
       const res = await fetch('/api/music/tracks', {
         method: 'POST',
@@ -206,13 +237,20 @@ export const MoreTab: React.FC<MoreTabProps> = ({
           artistName: uploadArtist || user.display_name,
           artistCity: uploadCity,
           genre: uploadGenre,
+          albumName: embeddedMeta?.albumName || undefined,
+          releaseYear: parsedYear && Number.isFinite(parsedYear) ? parsedYear : undefined,
+          isExplicit: uploadIsExplicit,
+          rightsOwner: uploadRightsOwner.trim() || undefined,
+          bpm: embeddedMeta?.bpm || undefined,
+          audioSha256,
           audioUrl,
           lowDataAudioUrl,
           durationSec,
           audioSizeBytes,
           lowDataSizeBytes,
           coverDataUrl: uploadCoverDataUrl || undefined,
-          generateAiCover: !uploadCoverDataUrl && generateAiCover,
+          coverImageUrl: !uploadCoverDataUrl ? embeddedMeta?.coverImageUrl || undefined : undefined,
+          generateAiCover: !uploadCoverDataUrl && !embeddedMeta?.coverImageUrl && generateAiCover,
           createPlaylistTitle: createPromoPlaylistTitle.trim() || undefined,
         }),
       });
@@ -221,8 +259,15 @@ export const MoreTab: React.FC<MoreTabProps> = ({
         setTipFeedback({ type: 'err', text: out.error || 'Music upload failed' });
       } else {
         const kbLow = lowDataSizeBytes ? ` (Low-data stream: ${Math.round(lowDataSizeBytes / 1024)} KB)` : '';
-        setTipFeedback({ type: 'ok', text: `Published "${uploadTitle}" permanently to Zoin Radio${kbLow}!` });
+        const msg =
+          out.status === 'pending_review'
+            ? `Submitted "${uploadTitle}" for moderator review${kbLow}. Once approved, it enters Zoin Radio rotation!`
+            : `Published "${uploadTitle}" permanently to Zoin Radio${kbLow}!`;
+        setTipFeedback({ type: 'ok', text: msg });
         setUploadTitle('');
+        setUploadReleaseYear('');
+        setUploadRightsOwner('');
+        setUploadIsExplicit(false);
         setUploadAudioFile(null);
         setUploadAudioName('');
         setUploadCoverDataUrl('');
@@ -233,6 +278,93 @@ export const MoreTab: React.FC<MoreTabProps> = ({
       setTipFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Network error uploading music' });
     } finally {
       setUploadingMusic(false);
+    }
+  };
+
+  const startEditMyTrack = (tr: Track) => {
+    setEditingTrackId(tr.id);
+    setConfirmDeleteId(null);
+    setEditTitle(tr.title);
+    setEditArtist(tr.artist_name);
+    setEditCity(tr.artist_city || 'Lusaka');
+    const trackGenre = tr.genre || CANONICAL_MUSIC_GENRES[0];
+    setEditGenre(
+      CANONICAL_MUSIC_GENRES.includes(trackGenre as (typeof CANONICAL_MUSIC_GENRES)[number])
+        ? trackGenre
+        : CANONICAL_MUSIC_GENRES[0]
+    );
+    setEditReleaseYear(tr.release_year ? String(tr.release_year) : '');
+    setEditRightsOwner(tr.rights_owner || '');
+    setEditIsExplicit(Boolean(tr.is_explicit));
+    setEditCoverDataUrl('');
+  };
+
+  const handleSaveMyTrack = async (trackId: number) => {
+    if (!token) return;
+    if (!editTitle.trim() || !editArtist.trim()) {
+      setTipFeedback({ type: 'err', text: 'Song title and artist name cannot be empty.' });
+      return;
+    }
+    setSavingTrackId(trackId);
+    setTipFeedback(null);
+    try {
+      const parsedYear = editReleaseYear.trim() ? Number(editReleaseYear.trim()) : null;
+      const res = await fetch(`/api/music/tracks/${trackId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          title: editTitle.trim(),
+          artistName: editArtist.trim(),
+          artistCity: editCity.trim() || 'Lusaka',
+          genre: editGenre,
+          releaseYear: parsedYear && Number.isFinite(parsedYear) ? parsedYear : null,
+          isExplicit: editIsExplicit,
+          rightsOwner: editRightsOwner.trim() || null,
+          coverDataUrl: editCoverDataUrl || undefined,
+        }),
+      });
+      const out = await res.json();
+      if (!res.ok) {
+        setTipFeedback({ type: 'err', text: out.error || 'Failed to update track' });
+      } else {
+        setEditingTrackId(null);
+        setEditCoverDataUrl('');
+        setTipFeedback({ type: 'ok', text: `Updated "${editTitle.trim()}" successfully.` });
+        onRefresh();
+      }
+    } catch (err) {
+      setTipFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Failed to update track' });
+    } finally {
+      setSavingTrackId(null);
+    }
+  };
+
+  const handleDeleteMyTrack = async (trackId: number, title: string) => {
+    if (!token) return;
+    setDeletingTrackId(trackId);
+    setTipFeedback(null);
+    try {
+      const res = await fetch(`/api/music/tracks/${trackId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const out = await res.json();
+      if (!res.ok) {
+        setTipFeedback({ type: 'err', text: out.error || 'Failed to delete track' });
+      } else {
+        if (playingTrackId === trackId) {
+          stopPreview();
+          setPlayingTrackId(null);
+        }
+        setConfirmDeleteId(null);
+        if (editingTrackId === trackId) setEditingTrackId(null);
+        setTipFeedback({ type: 'ok', text: `Deleted "${title}" from catalog.` });
+        onRefresh();
+      }
+    } catch (err) {
+      setTipFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Failed to delete track' });
+    } finally {
+      setDeletingTrackId(null);
     }
   };
 
@@ -363,7 +495,7 @@ export const MoreTab: React.FC<MoreTabProps> = ({
                   <span>Promote Your Music on Zoin Radio (Local Artists)</span>
                 </h2>
                 <p className="text-xs text-[#B9AECB]">
-                  Upload your track and album cover so AI radio presenters pick & play your music on internet radio.
+                  Upload your audio file and cover artwork. Submissions enter quick moderator review before airing live across Zoin Radio.
                 </p>
               </div>
             </div>
@@ -392,19 +524,30 @@ export const MoreTab: React.FC<MoreTabProps> = ({
                 placeholder="City (e.g. Lusaka, Kitwe)"
                 className="min-h-[42px] rounded-xl bg-white/5 border border-white/15 px-3 text-xs text-white"
               />
-              <input
-                type="text"
+              <select
                 value={uploadGenre}
                 onChange={(e) => setUploadGenre(e.target.value)}
-                placeholder="Genre (e.g. Kalindula, Zed Hip-Hop)"
-                className="min-h-[42px] rounded-xl bg-white/5 border border-white/15 px-3 text-xs text-white"
-              />
+                aria-label="Music genre"
+                className="min-h-[42px] rounded-xl bg-[#161224] border border-white/15 px-3 text-xs text-white"
+              >
+                {CANONICAL_MUSIC_GENRES.map((g) => (
+                  <option key={g} value={g} className="bg-[#161224] text-white">
+                    {g}
+                  </option>
+                ))}
+              </select>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-              <label className="min-h-[44px] px-3 rounded-xl bg-white/5 border border-white/15 flex items-center justify-center gap-2 text-xs text-white/85 cursor-pointer hover:bg-white/10 truncate">
+              <label
+                className={`min-h-[44px] px-3 rounded-xl border flex items-center justify-center gap-2 text-xs cursor-pointer truncate ${
+                  uploadAudioFile
+                    ? 'bg-emerald-500/10 border-emerald-400/40 text-emerald-100'
+                    : 'bg-white/5 border-white/15 text-white/85 hover:bg-white/10'
+                }`}
+              >
                 <Music className="h-4 w-4 text-orange-400 shrink-0" />
-                <span className="truncate">{uploadAudioName || 'Upload Audio File (MP3/WAV)'}</span>
+                <span className="truncate">{uploadAudioName || 'Select Audio File * (MP3/WAV/M4A)'}</span>
                 <input
                   type="file"
                   accept="audio/*"
@@ -420,7 +563,7 @@ export const MoreTab: React.FC<MoreTabProps> = ({
 
               <label className="min-h-[44px] px-3 rounded-xl bg-white/5 border border-white/15 flex items-center justify-center gap-2 text-xs text-white/85 cursor-pointer hover:bg-white/10 truncate">
                 <ImagePlus className="h-4 w-4 text-emerald-400 shrink-0" />
-                <span className="truncate">{uploadCoverDataUrl ? 'Album Cover Attached' : 'Upload Album Cover'}</span>
+                <span className="truncate">{uploadCoverDataUrl ? 'Album Cover Attached' : 'Upload Album Cover (Optional)'}</span>
                 <input
                   type="file"
                   accept="image/png,image/jpeg,image/webp"
@@ -442,6 +585,33 @@ export const MoreTab: React.FC<MoreTabProps> = ({
               />
             </div>
 
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-center">
+              <input
+                type="number"
+                min={1950}
+                max={2100}
+                value={uploadReleaseYear}
+                onChange={(e) => setUploadReleaseYear(e.target.value)}
+                placeholder="Release year (optional, e.g. 2025)"
+                className="min-h-[40px] rounded-xl bg-white/5 border border-white/15 px-3 text-xs text-white"
+              />
+              <input
+                type="text"
+                value={uploadRightsOwner}
+                onChange={(e) => setUploadRightsOwner(e.target.value)}
+                placeholder="Rights owner / label (defaults to artist)"
+                className="min-h-[40px] rounded-xl bg-white/5 border border-white/15 px-3 text-xs text-white"
+              />
+              <label className="min-h-[40px] px-3 rounded-xl bg-white/5 border border-white/15 flex items-center gap-2 text-xs text-white/80 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={uploadIsExplicit}
+                  onChange={(e) => setUploadIsExplicit(e.target.checked)}
+                />
+                <span>Contains explicit lyrics (E)</span>
+              </label>
+            </div>
+
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
               <label className="flex items-center gap-2 text-xs text-white/75 cursor-pointer">
                 <input
@@ -450,17 +620,234 @@ export const MoreTab: React.FC<MoreTabProps> = ({
                   onChange={(e) => setGenerateAiCover(e.target.checked)}
                 />
                 <Sparkles className="h-3.5 w-3.5 text-amber-300" />
-                <span>If no cover uploaded, let AI create album cover artwork</span>
+                <span>If no embedded or uploaded cover, generate artwork automatically</span>
               </label>
               <button
                 type="submit"
-                disabled={uploadingMusic}
-                className="min-h-[44px] px-5 rounded-xl bg-gradient-to-r from-orange-500 to-emerald-500 text-slate-950 font-bold text-xs shrink-0 disabled:opacity-50"
+                disabled={uploadingMusic || !uploadAudioFile}
+                className="min-h-[44px] px-5 rounded-xl bg-gradient-to-r from-orange-500 to-emerald-500 text-slate-950 font-bold text-xs shrink-0 disabled:opacity-45"
               >
-                {uploadingMusic ? 'Uploading...' : 'Publish Track to Radio'}
+                {uploadingMusic ? 'Uploading & Normalizing...' : 'Submit Track to Radio'}
               </button>
             </div>
           </form>
+
+          {/* My Uploaded Tracks Self-Management */}
+          {user && (
+            <div className={`${cardSurface} rounded-3xl p-5 space-y-3`}>
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h2 className="font-display text-lg font-bold text-white">My uploaded tracks</h2>
+                  <p className="text-xs text-[#B9AECB]">
+                    Edit track metadata, check review approval status, or remove your submissions.
+                  </p>
+                </div>
+                <span className="font-mono-num text-xs text-white/70 bg-white/5 border border-white/10 rounded-xl px-2.5 py-1">
+                  {myTracks.length} {myTracks.length === 1 ? 'track' : 'tracks'}
+                </span>
+              </div>
+
+              {myTracks.length === 0 ? (
+                <div className="rounded-2xl border border-white/10 bg-white/[0.03] p-4 text-xs text-white/65">
+                  You have not uploaded any tracks yet. Use the form above to submit your music to Zoin Radio.
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {myTracks.map((tr) => {
+                    const status = tr.status || 'approved';
+                    const isEditing = editingTrackId === tr.id;
+                    const isPlaying = playingTrackId === tr.id;
+                    const isConfirmDelete = confirmDeleteId === tr.id;
+
+                    return (
+                      <div key={tr.id} className="rounded-2xl border border-white/10 bg-white/[0.04] p-3 space-y-3">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                          <div className="flex items-center gap-3 min-w-0">
+                            <TrackCoverArt accent={tr.accent_color} title={tr.title} coverImageUrl={tr.cover_image_url} />
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-sm font-semibold text-white truncate">{tr.title}</span>
+                                {tr.is_explicit ? (
+                                  <span className="px-1.5 py-0.5 rounded bg-white/15 text-[10px] font-bold text-white">E</span>
+                                ) : null}
+                                {status === 'pending_review' && (
+                                  <span className="px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/40 text-[10px] font-semibold text-amber-200">
+                                    Pending Review
+                                  </span>
+                                )}
+                                {status === 'approved' && (
+                                  <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-[10px] font-semibold text-emerald-200">
+                                    Approved · Live Rotation
+                                  </span>
+                                )}
+                                {status === 'archived' && (
+                                  <span className="px-2 py-0.5 rounded-full bg-white/10 border border-white/20 text-[10px] font-semibold text-white/70">
+                                    Archived
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-xs text-[#B9AECB] truncate mt-0.5">
+                                {tr.artist_name} · {tr.genre} · {tr.artist_city}
+                                {tr.release_year ? ` · ${tr.release_year}` : ''}
+                                {tr.rights_owner ? ` · © ${tr.rights_owner}` : ''}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => toggleTrackPreview(tr)}
+                              className="min-h-[38px] min-w-[38px] rounded-xl bg-white/10 flex items-center justify-center text-white hover:bg-white/20"
+                              aria-label={isPlaying ? 'Stop preview' : 'Play preview'}
+                            >
+                              {isPlaying ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => (isEditing ? setEditingTrackId(null) : startEditMyTrack(tr))}
+                              className="min-h-[38px] px-3 rounded-xl bg-white/10 text-xs font-semibold text-white flex items-center gap-1.5 hover:bg-white/20"
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                              <span>{isEditing ? 'Close' : 'Edit'}</span>
+                            </button>
+                            {isConfirmDelete ? (
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  disabled={deletingTrackId === tr.id}
+                                  onClick={() => void handleDeleteMyTrack(tr.id, tr.title)}
+                                  className="min-h-[38px] px-2.5 rounded-xl bg-rose-500 text-white text-xs font-bold flex items-center gap-1 disabled:opacity-50"
+                                >
+                                  <Check className="h-3.5 w-3.5" />
+                                  <span>{deletingTrackId === tr.id ? '...' : 'Confirm'}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteId(null)}
+                                  className="min-h-[38px] min-w-[38px] rounded-xl bg-white/10 text-white/80 flex items-center justify-center"
+                                  aria-label="Cancel delete"
+                                >
+                                  <X className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(tr.id)}
+                                className="min-h-[38px] min-w-[38px] rounded-xl bg-rose-500/15 border border-rose-400/30 text-rose-200 flex items-center justify-center hover:bg-rose-500/25"
+                                aria-label={`Delete ${tr.title}`}
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {isEditing && (
+                          <div className="pt-3 border-t border-white/10 space-y-2.5">
+                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                              <input
+                                type="text"
+                                value={editTitle}
+                                onChange={(e) => setEditTitle(e.target.value)}
+                                placeholder="Song title"
+                                className="min-h-[38px] rounded-xl bg-white/5 border border-white/15 px-3 text-xs text-white"
+                              />
+                              <input
+                                type="text"
+                                value={editArtist}
+                                onChange={(e) => setEditArtist(e.target.value)}
+                                placeholder="Artist name"
+                                className="min-h-[38px] rounded-xl bg-white/5 border border-white/15 px-3 text-xs text-white"
+                              />
+                              <input
+                                type="text"
+                                value={editCity}
+                                onChange={(e) => setEditCity(e.target.value)}
+                                placeholder="City"
+                                className="min-h-[38px] rounded-xl bg-white/5 border border-white/15 px-3 text-xs text-white"
+                              />
+                              <select
+                                value={editGenre}
+                                onChange={(e) => setEditGenre(e.target.value)}
+                                className="min-h-[38px] rounded-xl bg-[#161224] border border-white/15 px-3 text-xs text-white"
+                              >
+                                {CANONICAL_MUSIC_GENRES.map((g) => (
+                                  <option key={g} value={g} className="bg-[#161224] text-white">
+                                    {g}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 items-center">
+                              <input
+                                type="number"
+                                min={1950}
+                                max={2100}
+                                value={editReleaseYear}
+                                onChange={(e) => setEditReleaseYear(e.target.value)}
+                                placeholder="Release year"
+                                className="min-h-[38px] rounded-xl bg-white/5 border border-white/15 px-3 text-xs text-white"
+                              />
+                              <input
+                                type="text"
+                                value={editRightsOwner}
+                                onChange={(e) => setEditRightsOwner(e.target.value)}
+                                placeholder="Rights owner / label"
+                                className="min-h-[38px] rounded-xl bg-white/5 border border-white/15 px-3 text-xs text-white"
+                              />
+                              <label className="min-h-[38px] px-3 rounded-xl bg-white/5 border border-white/15 flex items-center gap-2 text-xs text-white/85 cursor-pointer">
+                                <ImagePlus className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                                <span className="truncate">{editCoverDataUrl ? 'New Cover Ready' : 'Replace Cover'}</span>
+                                <input
+                                  type="file"
+                                  accept="image/png,image/jpeg,image/webp"
+                                  className="hidden"
+                                  onChange={async (e) => {
+                                    const f = e.target.files?.[0];
+                                    if (!f) return;
+                                    setEditCoverDataUrl(await readFileDataUrl(f));
+                                  }}
+                                />
+                              </label>
+                            </div>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <label className="flex items-center gap-2 text-xs text-white/80 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={editIsExplicit}
+                                  onChange={(e) => setEditIsExplicit(e.target.checked)}
+                                />
+                                <span>Explicit lyrics (E)</span>
+                              </label>
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingTrackId(null)}
+                                  className="min-h-[36px] px-3 rounded-xl bg-white/10 text-xs text-white/80"
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={savingTrackId === tr.id}
+                                  onClick={() => void handleSaveMyTrack(tr.id)}
+                                  className="min-h-[36px] px-4 rounded-xl bg-emerald-500 text-slate-950 text-xs font-bold disabled:opacity-50"
+                                >
+                                  {savingTrackId === tr.id ? 'Saving...' : 'Save Changes'}
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             <div className={`${cardSurface} rounded-3xl p-5 space-y-3`}>

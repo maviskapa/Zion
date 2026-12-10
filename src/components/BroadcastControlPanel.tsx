@@ -15,12 +15,23 @@ import {
   Pause,
   Play,
   Trash2,
+  Calendar,
+  FileText,
+  RotateCcw,
+  Save,
+  SlidersHorizontal,
+  ShieldCheck,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import {
   AdBookingRecord,
   CatClockSnapshot,
+  HourlyBroadcastScriptBlock,
   LiveGuestBooking,
   RadioRateCard,
+  SixtyMinClockSegment,
+  VerifiedFactBullet,
 } from '../types';
 
 export interface BroadcastChannelSummary {
@@ -44,9 +55,22 @@ export interface BroadcastChannelSummary {
   is_active: number;
 }
 
+export interface Broadcast24hAdminData {
+  packDate: string;
+  currentCatHour: number;
+  shortHourStr: string;
+  catHourOverride: number | null;
+  verbatimMode: boolean;
+  currentHourBlock: HourlyBroadcastScriptBlock;
+  sixtyMinClock: SixtyMinClockSegment[];
+  verifiedFacts: VerifiedFactBullet[];
+  hours: HourlyBroadcastScriptBlock[];
+}
+
 interface BroadcastControlPanelProps {
   token: string;
   catClock?: CatClockSnapshot;
+  broadcast24h?: Broadcast24hAdminData;
   rateCard?: RadioRateCard;
   channels: BroadcastChannelSummary[];
   guestBookings: LiveGuestBooking[];
@@ -68,6 +92,7 @@ async function parseJsonSafe(res: Response): Promise<Record<string, unknown>> {
 export const BroadcastControlPanel: React.FC<BroadcastControlPanelProps> = ({
   token,
   catClock,
+  broadcast24h,
   rateCard,
   channels,
   guestBookings,
@@ -78,6 +103,27 @@ export const BroadcastControlPanel: React.FC<BroadcastControlPanelProps> = ({
 }) => {
   const [showClockDrawer, setShowClockDrawer] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  // 24-Hour Broadcast Script Pack & 60-Min Clock Manager State
+  const [scheduleFilterSlug, setScheduleFilterSlug] = useState<string>('all');
+  const [selectedHourIndex, setSelectedHourIndex] = useState<number | null>(null);
+  const [hourDraft, setHourDraft] = useState<HourlyBroadcastScriptBlock | null>(null);
+  const [savingHour, setSavingHour] = useState(false);
+  const [synthesizingHour, setSynthesizingHour] = useState<number | null>(null);
+  const [confirmResetAll, setConfirmResetAll] = useState(false);
+  const [resettingPack, setResettingPack] = useState(false);
+
+  const [packDateDraft, setPackDateDraft] = useState<string>(broadcast24h?.packDate || 'Thursday, December 10, 2026');
+  const [savingClockConfig, setSavingClockConfig] = useState(false);
+  const [show60MinEditor, setShow60MinEditor] = useState(false);
+  const [clockSegmentsDraft, setClockSegmentsDraft] = useState<SixtyMinClockSegment[]>(
+    broadcast24h?.sixtyMinClock || []
+  );
+
+  React.useEffect(() => {
+    if (broadcast24h?.packDate) setPackDateDraft(broadcast24h.packDate);
+    if (broadcast24h?.sixtyMinClock) setClockSegmentsDraft(broadcast24h.sixtyMinClock);
+  }, [broadcast24h?.packDate, broadcast24h?.sixtyMinClock]);
 
   // Sponsor naming rights & language quick edit
   const [sponsorDrafts, setSponsorDrafts] = useState<Record<number, string>>({});
@@ -323,6 +369,127 @@ export const BroadcastControlPanel: React.FC<BroadcastControlPanelProps> = ({
     await onRefresh();
   };
 
+  const handleSelectHourForEdit = (block: HourlyBroadcastScriptBlock) => {
+    setSelectedHourIndex(block.hourIndex);
+    setHourDraft({ ...block });
+  };
+
+  const handleUpdateClockConfig = async (payload: {
+    catHourOverride?: number | string | null;
+    verbatimMode?: boolean;
+    packDate?: string;
+    sixtyMinClock?: SixtyMinClockSegment[];
+  }, successMsg: string) => {
+    setSavingClockConfig(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/admin/broadcast/clock-config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify(payload),
+      });
+      const out = await parseJsonSafe(res);
+      if (!res.ok) throw new Error(String(out.error || 'Failed to save clock settings'));
+      setFeedback({ type: 'ok', text: successMsg });
+      await onRefresh();
+      onRefreshGlobal();
+    } catch (err) {
+      setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Clock config update failed' });
+    } finally {
+      setSavingClockConfig(false);
+    }
+  };
+
+  const handleSaveHourDraft = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!hourDraft) return;
+    setSavingHour(true);
+    setFeedback(null);
+    try {
+      const res = await fetch(`/api/admin/broadcast/24h-schedule/${hourDraft.hourIndex}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify(hourDraft),
+      });
+      const out = await parseJsonSafe(res);
+      if (!res.ok) throw new Error(String(out.error || 'Failed to save hourly script block'));
+      setFeedback({
+        type: 'ok',
+        text: `Saved ${hourDraft.timeWindowLabel} (${hourDraft.showTitle}) across Zoin Radio.`,
+      });
+      await onRefresh();
+      onRefreshGlobal();
+    } catch (err) {
+      setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Could not save hour script' });
+    } finally {
+      setSavingHour(false);
+    }
+  };
+
+  const handleSynthesizeHour = async (hourIndex: number, showTitle: string) => {
+    setSynthesizingHour(hourIndex);
+    setFeedback(null);
+    try {
+      const res = await fetch(`/api/admin/broadcast/24h-schedule/${hourIndex}/synthesize`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      });
+      const out = await parseJsonSafe(res);
+      if (!res.ok) throw new Error(String(out.error || 'Synthesis failed'));
+      setFeedback({
+        type: 'ok',
+        text: `Synthesized live TTS audio for Hour ${String(hourIndex).padStart(2, '0')}:00 (${showTitle}).`,
+      });
+      await onRefresh();
+      onRefreshGlobal();
+    } catch (err) {
+      setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'TTS synthesis failed' });
+    } finally {
+      setSynthesizingHour(null);
+    }
+  };
+
+  const handleResetPack = async (hourIndex: number | 'all') => {
+    setResettingPack(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/admin/broadcast/24h-schedule/reset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ hourIndex }),
+      });
+      const out = await parseJsonSafe(res);
+      if (!res.ok) throw new Error(String(out.error || 'Reset failed'));
+      setConfirmResetAll(false);
+      if (hourIndex !== 'all' && Array.isArray(out.hours)) {
+        const refreshed = (out.hours as HourlyBroadcastScriptBlock[]).find((h) => h.hourIndex === hourIndex);
+        if (refreshed) setHourDraft(refreshed);
+      } else {
+        setSelectedHourIndex(null);
+        setHourDraft(null);
+      }
+      setFeedback({
+        type: 'ok',
+        text:
+          hourIndex === 'all'
+            ? 'Reset all 24 hourly broadcast scripts & 60-min clock to December 2026 verified defaults.'
+            : `Reset Hour ${String(hourIndex).padStart(2, '0')}:00 CAT to verified pack default.`,
+      });
+      await onRefresh();
+      onRefreshGlobal();
+    } catch (err) {
+      setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Reset failed' });
+    } finally {
+      setResettingPack(false);
+    }
+  };
+
+  const filtered24hBlocks = useMemo(() => {
+    const list = broadcast24h?.hours || [];
+    if (scheduleFilterSlug === 'all') return list;
+    return list.filter((h) => h.channelSlug === scheduleFilterSlug);
+  }, [broadcast24h?.hours, scheduleFilterSlug]);
+
   const languages = rateCard?.languages || ['English', 'Bemba', 'Nyanja', 'Tonga', 'Lozi', 'Kaonde', 'Lunda', 'Luvale'];
 
   return (
@@ -532,6 +699,615 @@ export const BroadcastControlPanel: React.FC<BroadcastControlPanelProps> = ({
         </div>
       </div>
 
+      {/* Admin-Configurable 24-Hour CAT Broadcast Script Pack & 60-Min Clock */}
+      {broadcast24h && (
+        <div className="glass-card rounded-3xl p-5 border border-amber-400/20 space-y-5">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-white/10 pb-4">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2 text-xs text-amber-300 font-bold">
+                <Calendar className="h-4 w-4" />
+                <span>24-Hour Word-for-Word TTS Script Pack ({broadcast24h.packDate})</span>
+              </div>
+              <h2 className="font-display text-lg font-extrabold text-white">
+                Admin-Configurable 24h CAT Schedule &amp; 60-Min Clock
+              </h2>
+              <p className="text-xs text-[#B9AECB]">
+                Live CAT Hour: <span className="text-emerald-300 font-mono-num font-bold">{String(broadcast24h.currentCatHour).padStart(2, '0')}:00 CAT</span>
+                {' · '}Now On Air: <span className="text-white font-semibold">{broadcast24h.currentHourBlock?.showTitle}</span>
+                {broadcast24h.catHourOverride !== null && (
+                  <span className="ml-2 text-amber-300 font-semibold">(Admin Override Active)</span>
+                )}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShow60MinEditor((v) => !v)}
+                className="min-h-[38px] px-3 rounded-xl bg-white/8 border border-white/15 text-xs font-semibold text-white flex items-center gap-1.5"
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5 text-sky-300" />
+                <span>{show60MinEditor ? 'Hide 60-Min Clock' : 'Edit 60-Min Clock & Pods'}</span>
+                {show60MinEditor ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+              </button>
+
+              {confirmResetAll ? (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={resettingPack}
+                    onClick={() => void handleResetPack('all')}
+                    className="min-h-[38px] px-3 rounded-xl bg-rose-500 text-white text-xs font-bold"
+                  >
+                    {resettingPack ? 'Resetting...' : 'Confirm Reset All 24h'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmResetAll(false)}
+                    className="min-h-[38px] px-2.5 rounded-xl bg-white/10 text-xs text-white"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmResetAll(true)}
+                  className="min-h-[38px] px-3 rounded-xl bg-rose-500/15 border border-rose-400/30 text-rose-200 text-xs font-semibold flex items-center gap-1.5"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span>Reset Pack Defaults</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Global Clock Controls */}
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-3 bg-black/25 border border-white/10 rounded-2xl p-3.5">
+            <div className="md:col-span-4 space-y-1">
+              <label className="text-[11px] font-semibold text-white/75 block">Master CAT Hour Override (UTC+2)</label>
+              <select
+                disabled={savingClockConfig}
+                value={broadcast24h.catHourOverride === null ? '' : String(broadcast24h.catHourOverride)}
+                onChange={(e) => {
+                  const val = e.target.value === '' ? null : Number(e.target.value);
+                  void handleUpdateClockConfig(
+                    { catHourOverride: val },
+                    val === null
+                      ? 'Switched to Live Automatic Lusaka CAT Clock.'
+                      : `Locked studio master clock to ${String(val).padStart(2, '0')}:00 CAT.`
+                  );
+                }}
+                className="w-full min-h-[38px] rounded-xl bg-[#120924] border border-white/15 px-3 text-xs text-white"
+              >
+                <option value="">Auto Live Lusaka CAT (UTC+2)</option>
+                {broadcast24h.hours.map((h) => (
+                  <option key={h.hourIndex} value={String(h.hourIndex)}>
+                    {String(h.hourIndex).padStart(2, '0')}:00 CAT · {h.showTitle}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="md:col-span-3 space-y-1">
+              <label className="text-[11px] font-semibold text-white/75 block">Global Script Delivery Mode</label>
+              <button
+                type="button"
+                disabled={savingClockConfig}
+                onClick={() =>
+                  void handleUpdateClockConfig(
+                    { verbatimMode: !broadcast24h.verbatimMode },
+                    !broadcast24h.verbatimMode
+                      ? 'Enabled Word-for-Word Verbatim TTS Delivery.'
+                      : 'Enabled AI Script Expansion Mode.'
+                  )
+                }
+                className={`w-full min-h-[38px] px-3 rounded-xl border text-xs font-bold flex items-center justify-between ${
+                  broadcast24h.verbatimMode
+                    ? 'bg-emerald-500/20 border-emerald-400/45 text-emerald-200'
+                    : 'bg-amber-500/15 border-amber-400/35 text-amber-200'
+                }`}
+              >
+                <span>{broadcast24h.verbatimMode ? 'Verbatim TTS (Exact)' : 'AI Script Rewrite'}</span>
+                <span className="font-mono-num text-[10px] uppercase">
+                  {broadcast24h.verbatimMode ? 'ON' : 'OFF'}
+                </span>
+              </button>
+            </div>
+
+            <div className="md:col-span-5 space-y-1">
+              <label className="text-[11px] font-semibold text-white/75 block">Broadcast Pack Date Label</label>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={packDateDraft}
+                  onChange={(e) => setPackDateDraft(e.target.value)}
+                  className="flex-1 min-h-[38px] rounded-xl bg-white/5 border border-white/15 px-3 text-xs text-white"
+                />
+                <button
+                  type="button"
+                  disabled={savingClockConfig || !packDateDraft.trim()}
+                  onClick={() =>
+                    void handleUpdateClockConfig({ packDate: packDateDraft.trim() }, 'Updated broadcast pack date.')
+                  }
+                  className="min-h-[38px] px-3.5 rounded-xl bg-amber-400 text-slate-950 text-xs font-bold shrink-0"
+                >
+                  Save Date
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Verified Dec 2026 Zambian Facts Reference Strip */}
+          <div className="rounded-2xl bg-emerald-500/8 border border-emerald-400/20 p-3.5 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs font-bold text-emerald-300 flex items-center gap-1.5">
+                <ShieldCheck className="h-4 w-4" />
+                <span>Verified December 2026 Zambian Broadcast Facts (Active in Ticker &amp; Scripts)</span>
+              </div>
+              {hourDraft && (
+                <span className="text-[11px] text-amber-200">Click &ldquo;+ Seg 1&rdquo; to insert into active editor</span>
+              )}
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+              {broadcast24h.verifiedFacts.map((fact) => (
+                <div
+                  key={fact.id}
+                  className="rounded-xl bg-black/35 border border-white/10 p-2.5 text-[11px] flex items-start justify-between gap-2"
+                >
+                  <div className="min-w-0">
+                    <div className="font-bold text-white">{fact.headline}</div>
+                    <div className="text-white/70 leading-snug mt-0.5">{fact.body}</div>
+                  </div>
+                  {hourDraft && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setHourDraft((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                segment1Script: `${prev.segment1Script}\n${prev.hostOneName}: "${fact.body}"`.trim(),
+                              }
+                            : prev
+                        )
+                      }
+                      className="px-2 py-1 rounded-lg bg-emerald-500/20 border border-emerald-400/35 text-emerald-200 text-[10px] font-bold shrink-0 whitespace-nowrap"
+                    >
+                      + Seg 1
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Editable 60-Minute Clock & Ad Pod Rotation */}
+          {show60MinEditor && (
+            <div className="rounded-2xl bg-black/35 border border-sky-400/25 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-display text-sm font-bold text-white">
+                    Standard 60-Minute TTS Clock &amp; Ad Pod Rotation
+                  </h3>
+                  <p className="text-[11px] text-[#B9AECB]">
+                    Configure segment labels, durations, and Ad Pod A/B/C cue notes displayed across listener &amp; studio consoles.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={savingClockConfig}
+                  onClick={() =>
+                    void handleUpdateClockConfig(
+                      { sixtyMinClock: clockSegmentsDraft },
+                      'Saved custom 60-minute hourly clock template.'
+                    )
+                  }
+                  className="min-h-[36px] px-3.5 rounded-xl bg-sky-400 text-slate-950 text-xs font-bold flex items-center gap-1.5"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  <span>Save 60-Min Clock</span>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                {clockSegmentsDraft.map((seg, idx) => (
+                  <div
+                    key={seg.id}
+                    className={`rounded-xl border p-3 space-y-2 text-xs ${
+                      seg.kind === 'ad_pod'
+                        ? 'bg-amber-500/10 border-amber-400/30'
+                        : 'bg-white/5 border-white/10'
+                    }`}
+                  >
+                    <div className="grid grid-cols-12 gap-2">
+                      <input
+                        type="text"
+                        value={seg.window}
+                        onChange={(e) =>
+                          setClockSegmentsDraft((prev) =>
+                            prev.map((item, i) => (i === idx ? { ...item, window: e.target.value } : item))
+                          )
+                        }
+                        className="col-span-4 min-h-[32px] rounded-lg bg-black/40 border border-white/15 px-2 font-mono-num text-[11px] text-amber-300 font-bold"
+                      />
+                      <input
+                        type="text"
+                        value={seg.label}
+                        onChange={(e) =>
+                          setClockSegmentsDraft((prev) =>
+                            prev.map((item, i) => (i === idx ? { ...item, label: e.target.value } : item))
+                          )
+                        }
+                        className="col-span-6 min-h-[32px] rounded-lg bg-black/40 border border-white/15 px-2 text-[11px] font-semibold text-white"
+                      />
+                      <input
+                        type="number"
+                        min={15}
+                        max={3600}
+                        value={seg.durationSec}
+                        onChange={(e) =>
+                          setClockSegmentsDraft((prev) =>
+                            prev.map((item, i) =>
+                              i === idx ? { ...item, durationSec: Number(e.target.value || 60) } : item
+                            )
+                          )
+                        }
+                        className="col-span-2 min-h-[32px] rounded-lg bg-black/40 border border-white/15 px-1.5 font-mono-num text-[11px] text-right text-white"
+                        title="Duration in seconds"
+                      />
+                    </div>
+                    <input
+                      type="text"
+                      value={seg.notes}
+                      onChange={(e) =>
+                        setClockSegmentsDraft((prev) =>
+                          prev.map((item, i) => (i === idx ? { ...item, notes: e.target.value } : item))
+                        )
+                      }
+                      className="w-full min-h-[30px] rounded-lg bg-black/30 border border-white/10 px-2 text-[11px] text-[#B9AECB]"
+                    />
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* 24-Hour Matrix + Hourly Script Editor */}
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
+            <div className="xl:col-span-6 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-bold text-white flex items-center gap-1.5">
+                  <FileText className="h-4 w-4 text-amber-400" />
+                  <span>24-Hour CAT Broadcast Matrix ({filtered24hBlocks.length} slots)</span>
+                </div>
+                <select
+                  value={scheduleFilterSlug}
+                  onChange={(e) => setScheduleFilterSlug(e.target.value)}
+                  className="min-h-[36px] rounded-xl bg-[#120924] border border-white/15 px-2.5 text-xs text-white"
+                >
+                  <option value="all">All 10 Channels (24 Hours)</option>
+                  {channels.map((ch) => (
+                    <option key={ch.slug} value={ch.slug}>
+                      {ch.name} ({ch.slug})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="space-y-2 max-h-[620px] overflow-y-auto pr-1">
+                {filtered24hBlocks.map((blk) => {
+                  const isNow = blk.hourIndex === broadcast24h.currentCatHour;
+                  const isEditing = selectedHourIndex === blk.hourIndex;
+                  const chInfo = channels.find((c) => c.slug === blk.channelSlug);
+                  return (
+                    <div
+                      key={blk.hourIndex}
+                      className={`rounded-2xl border p-3 space-y-2 transition ${
+                        isEditing
+                          ? 'bg-amber-400/15 border-amber-400'
+                          : isNow
+                          ? 'bg-emerald-500/10 border-emerald-400/45'
+                          : 'bg-black/30 border-white/10 hover:border-white/25'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                            <span className="font-mono-num font-bold text-amber-300">{blk.timeWindowLabel}</span>
+                            {isNow && (
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-500 text-slate-950 text-[10px] font-extrabold uppercase">
+                                LIVE CAT
+                              </span>
+                            )}
+                            {blk.isVoiceTrack && (
+                              <span className="px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/35 text-sky-200 text-[10px] font-semibold">
+                                Voice-Track
+                              </span>
+                            )}
+                            {!blk.isActive && (
+                              <span className="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-200 text-[10px] font-semibold">
+                                Inactive
+                              </span>
+                            )}
+                          </div>
+                          <div className="font-display text-sm font-bold text-white truncate mt-0.5">
+                            {blk.showTitle}
+                          </div>
+                          <div className="text-[11px] text-[#B9AECB] truncate">
+                            {chInfo?.name || blk.fallbackChannelName} (<span className="font-mono-num">{blk.channelSlug}</span>) · {blk.hostsLabel}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleSelectHourForEdit(blk)}
+                            className="min-h-[32px] px-2.5 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[11px] font-bold"
+                          >
+                            Edit Script
+                          </button>
+                          <button
+                            type="button"
+                            disabled={synthesizingHour === blk.hourIndex}
+                            onClick={() => void handleSynthesizeHour(blk.hourIndex, blk.showTitle)}
+                            className="min-h-[32px] px-2.5 rounded-lg bg-amber-400/20 border border-amber-400/40 text-amber-200 text-[11px] font-bold flex items-center gap-1"
+                          >
+                            <Sparkles className="h-3 w-3" />
+                            <span>{synthesizingHour === blk.hourIndex ? 'TTS...' : 'Render'}</span>
+                          </button>
+                        </div>
+                      </div>
+                      <div className="text-[10px] font-mono-num text-white/55 truncate">
+                        Pod A: {blk.podA} · Pod B: {blk.podB} · Pod C: {blk.podC}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Hourly Script Block Editor */}
+            <div className="xl:col-span-6">
+              {!hourDraft ? (
+                <div className="rounded-2xl bg-black/30 border border-white/10 p-8 text-center space-y-2">
+                  <FileText className="h-8 w-8 text-amber-400/60 mx-auto" />
+                  <div className="text-sm font-bold text-white">Select Any Hour (`00:00` – `23:00 CAT`) to Edit</div>
+                  <p className="text-xs text-[#B9AECB]">
+                    Customize channel routing across all 10 stations, dual-host names, voice-track status, verbatim word-for-word scripts (Segments 1–4), and Ad Pods A/B/C.
+                  </p>
+                </div>
+              ) : (
+                <form
+                  onSubmit={handleSaveHourDraft}
+                  className="rounded-2xl bg-black/35 border border-amber-400/35 p-4 space-y-3 text-xs"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-white/10">
+                    <div>
+                      <div className="font-mono-num text-[11px] text-amber-300 font-bold">
+                        {hourDraft.timeWindowLabel} (Hour #{hourDraft.hourIndex})
+                      </div>
+                      <div className="font-display text-sm font-bold text-white">{hourDraft.showTitle}</div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={resettingPack}
+                        onClick={() => void handleResetPack(hourDraft.hourIndex)}
+                        className="min-h-[32px] px-2.5 rounded-lg bg-white/10 text-white/80 text-[11px] font-semibold flex items-center gap-1"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        <span>Reset Hour</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={synthesizingHour === hourDraft.hourIndex}
+                        onClick={() => void handleSynthesizeHour(hourDraft.hourIndex, hourDraft.showTitle)}
+                        className="min-h-[32px] px-2.5 rounded-lg bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 text-[11px] font-bold flex items-center gap-1"
+                      >
+                        <Sparkles className="h-3 w-3" />
+                        <span>{synthesizingHour === hourDraft.hourIndex ? 'Rendering...' : 'Synthesize TTS'}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="text-[11px] text-white/70 block mb-1">Target Station (All 10 Channels)</label>
+                      <select
+                        value={hourDraft.channelSlug}
+                        onChange={(e) => setHourDraft({ ...hourDraft, channelSlug: e.target.value })}
+                        className="w-full min-h-[36px] rounded-xl bg-[#120924] border border-white/15 px-2.5 text-xs text-white"
+                      >
+                        {channels.map((ch) => (
+                          <option key={ch.slug} value={ch.slug}>
+                            {ch.name} ({ch.slug})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="text-[11px] text-white/70 block mb-1">Show Title</label>
+                      <input
+                        type="text"
+                        required
+                        value={hourDraft.showTitle}
+                        onChange={(e) => setHourDraft({ ...hourDraft, showTitle: e.target.value })}
+                        className="w-full min-h-[36px] rounded-xl bg-white/5 border border-white/15 px-2.5 text-xs text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[11px] text-white/70 block mb-1">Host 1</label>
+                      <input
+                        type="text"
+                        required
+                        value={hourDraft.hostOneName}
+                        onChange={(e) => setHourDraft({ ...hourDraft, hostOneName: e.target.value })}
+                        className="w-full min-h-[36px] rounded-xl bg-white/5 border border-white/15 px-2.5 text-xs text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[11px] text-white/70 block mb-1">Host 2 (Optional)</label>
+                      <input
+                        type="text"
+                        value={hourDraft.hostTwoName || ''}
+                        onChange={(e) =>
+                          setHourDraft({ ...hourDraft, hostTwoName: e.target.value.trim() ? e.target.value : null })
+                        }
+                        className="w-full min-h-[36px] rounded-xl bg-white/5 border border-white/15 px-2.5 text-xs text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[11px] text-white/70 block mb-1">Broadcast Language</label>
+                      <select
+                        value={hourDraft.languageFocus}
+                        onChange={(e) => setHourDraft({ ...hourDraft, languageFocus: e.target.value })}
+                        className="w-full min-h-[36px] rounded-xl bg-[#120924] border border-white/15 px-2.5 text-xs text-white"
+                      >
+                        {languages.map((lang) => (
+                          <option key={lang} value={lang}>
+                            {lang}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="text-[11px] text-white/70 block mb-1">Interaction Mode</label>
+                      <select
+                        value={hourDraft.interactionMode}
+                        onChange={(e) =>
+                          setHourDraft({
+                            ...hourDraft,
+                            interactionMode: e.target.value as 'ai_dual' | 'ai_live_interview',
+                          })
+                        }
+                        className="w-full min-h-[36px] rounded-xl bg-[#120924] border border-white/15 px-2.5 text-xs text-white"
+                      >
+                        <option value="ai_dual">AI Dual-Host Broadcast</option>
+                        <option value="ai_live_interview">Interactive / Live Guest Call-In</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-4 pt-1">
+                    <label className="flex items-center gap-1.5 text-[11px] text-sky-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={hourDraft.isVoiceTrack}
+                        onChange={(e) => setHourDraft({ ...hourDraft, isVoiceTrack: e.target.checked })}
+                      />
+                      <span>Voice-Track Mode</span>
+                    </label>
+                    <label className="flex items-center gap-1.5 text-[11px] text-emerald-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={hourDraft.useVerbatim}
+                        onChange={(e) => setHourDraft({ ...hourDraft, useVerbatim: e.target.checked })}
+                      />
+                      <span>Use Verbatim Script Word-for-Word</span>
+                    </label>
+                    <label className="flex items-center gap-1.5 text-[11px] text-amber-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={hourDraft.isActive}
+                        onChange={(e) => setHourDraft({ ...hourDraft, isActive: e.target.checked })}
+                      />
+                      <span>Slot Active</span>
+                    </label>
+                  </div>
+
+                  <div className="space-y-2">
+                    <div>
+                      <label className="text-[11px] font-semibold text-amber-200 block mb-1">
+                        Segment 1 (:00–:14) — Cold Open &amp; Verified Feature
+                      </label>
+                      <textarea
+                        rows={4}
+                        value={hourDraft.segment1Script}
+                        onChange={(e) => setHourDraft({ ...hourDraft, segment1Script: e.target.value })}
+                        className="w-full rounded-xl bg-white/5 border border-white/15 p-2.5 text-xs text-white font-mono leading-relaxed"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[11px] font-semibold text-amber-200 block mb-1">
+                        Segment 2 (:15–:29) — Deep-Dive Dialogue / Analysis
+                      </label>
+                      <textarea
+                        rows={3}
+                        value={hourDraft.segment2Script}
+                        onChange={(e) => setHourDraft({ ...hourDraft, segment2Script: e.target.value })}
+                        className="w-full rounded-xl bg-white/5 border border-white/15 p-2.5 text-xs text-white font-mono leading-relaxed"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[11px] font-semibold text-emerald-200 block mb-1">
+                        Segment 3 (:30–:44) — Interactive Listener / Trivia / Voice Notes
+                      </label>
+                      <textarea
+                        rows={3}
+                        value={hourDraft.segment3Script}
+                        onChange={(e) => setHourDraft({ ...hourDraft, segment3Script: e.target.value })}
+                        className="w-full rounded-xl bg-white/5 border border-white/15 p-2.5 text-xs text-white font-mono leading-relaxed"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[11px] font-semibold text-emerald-200 block mb-1">
+                        Segment 4 (:45–:59) — Wrap-Up &amp; Next-Hour Handover
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={hourDraft.segment4Script}
+                        onChange={(e) => setHourDraft({ ...hourDraft, segment4Script: e.target.value })}
+                        className="w-full rounded-xl bg-white/5 border border-white/15 p-2.5 text-xs text-white font-mono leading-relaxed"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <div>
+                      <label className="text-[10px] text-white/65 block mb-1">Ad Pod A (:14–:15)</label>
+                      <input
+                        type="text"
+                        value={hourDraft.podA}
+                        onChange={(e) => setHourDraft({ ...hourDraft, podA: e.target.value })}
+                        className="w-full min-h-[34px] rounded-lg bg-white/5 border border-white/15 px-2 text-[11px] text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[10px] text-white/65 block mb-1">Ad Pod B (:29–:30)</label>
+                      <input
+                        type="text"
+                        value={hourDraft.podB}
+                        onChange={(e) => setHourDraft({ ...hourDraft, podB: e.target.value })}
+                        className="w-full min-h-[34px] rounded-lg bg-white/5 border border-white/15 px-2 text-[11px] text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[10px] text-white/65 block mb-1">Ad Pod C (:44–:45)</label>
+                      <input
+                        type="text"
+                        value={hourDraft.podC}
+                        onChange={(e) => setHourDraft({ ...hourDraft, podC: e.target.value })}
+                        className="w-full min-h-[34px] rounded-lg bg-white/5 border border-white/15 px-2 text-[11px] text-white"
+                      />
+                    </div>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={savingHour}
+                    className="w-full min-h-[42px] rounded-xl bg-gradient-to-r from-amber-400 to-orange-500 text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5"
+                  >
+                    <Save className="h-4 w-4" />
+                    <span>{savingHour ? 'Saving Script Block...' : `Save Hour ${String(hourDraft.hourIndex).padStart(2, '0')}:00 CAT Script`}</span>
+                  </button>
+                </form>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Topic Injection Queue + Live Guest Call-In Moderation */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         {/* Admin Topic Injection Queue */}
@@ -555,13 +1331,12 @@ export const BroadcastControlPanel: React.FC<BroadcastControlPanelProps> = ({
               onChange={(e) => setInjChannelId(e.target.value)}
               className="min-h-[40px] rounded-xl bg-[#120924] border border-white/15 px-2.5 text-xs text-white"
             >
-              {channels
-                .filter((c) => c.format === 'podcast_talk')
-                .map((c) => (
-                  <option key={c.id} value={String(c.id)}>
-                    {c.name}
-                  </option>
-                ))}
+              {channels.map((c) => (
+                <option key={c.id} value={String(c.id)}>
+                  {c.name}
+                  {c.format === 'music_mix' ? ' [Music Mix]' : ''}
+                </option>
+              ))}
             </select>
             <select
               value={injLanguage}

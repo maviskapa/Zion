@@ -216,8 +216,18 @@ export const StudioSuitePanel: React.FC<StudioSuitePanelProps> = ({
 
     return () => {
       cancelled = true;
+      void ctxAudio.close().catch(() => {});
     };
   }, [activeAudioBase64, studioTab]);
+
+  useEffect(() => {
+    return () => {
+      if (audioPreviewRef.current) {
+        audioPreviewRef.current.pause();
+        audioPreviewRef.current.src = '';
+      }
+    };
+  }, []);
 
   // Draw static/live preview frame for Social Audiogram Canvas
   useEffect(() => {
